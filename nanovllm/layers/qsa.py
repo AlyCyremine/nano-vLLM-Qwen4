@@ -1,0 +1,285 @@
+"""Single-sequence Qwen4 indexed attention with an explicit causal mask."""
+
+from dataclasses import dataclass, field
+from functools import partial
+import math
+from typing import Callable
+
+import torch
+import torch.nn.functional as F
+
+from .rotary_embedding import apply_rotary_emb
+
+
+@dataclass(frozen=True)
+class QSAConfig:
+    hidden_size: int = 2048
+    num_heads: int = 16
+    num_kv_heads: int = 2
+    head_dim: int = 256
+    rotary_dim: int = 64
+    rope_theta: float = 10_000_000.0
+    indexer_n_head: int = 4
+    indexer_head_dim: int = 128
+    indexer_top_k: int = 2048
+    compress_ratio: int = 4
+    eps: float = 1e-6
+    max_seq_len: int = 1024
+    kv_dtype: torch.dtype = torch.float16
+
+    def __post_init__(self):
+        for name in ("hidden_size", "num_heads", "num_kv_heads", "head_dim",
+                     "rotary_dim", "indexer_n_head", "indexer_head_dim",
+                     "indexer_top_k", "compress_ratio", "max_seq_len"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.compress_ratio <= 1 or self.indexer_top_k % self.compress_ratio:
+            raise ValueError("compress_ratio must exceed 1 and divide indexer_top_k")
+        if self.num_heads % self.num_kv_heads:
+            raise ValueError("num_kv_heads must divide num_heads")
+        if self.rotary_dim % 2 or self.rotary_dim > min(self.head_dim, self.indexer_head_dim):
+            raise ValueError("rotary_dim must be even and fit both head dimensions")
+        for name in ("rope_theta", "eps"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be positive and finite")
+        if self.kv_dtype not in (torch.float16, torch.float32):
+            raise ValueError("kv_dtype must be float16 or float32")
+
+
+@dataclass
+class QSAState:
+    """Only the first seq_len tokens and seq_len // compress_ratio pools are live."""
+
+    cfg: QSAConfig
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor
+    indexer_k_raw: torch.Tensor
+    indexer_k_pooled: torch.Tensor
+    seq_len: int = 0
+
+    @classmethod
+    def zeros(cls, cfg: QSAConfig, device):
+        kv = torch.zeros(cfg.max_seq_len, cfg.num_kv_heads, cfg.head_dim,
+                         dtype=cfg.kv_dtype, device=device)
+        raw = torch.zeros(cfg.max_seq_len, cfg.indexer_head_dim,
+                          dtype=torch.float32, device=device)
+        pooled = raw.new_zeros(cfg.max_seq_len // cfg.compress_ratio, cfg.indexer_head_dim)
+        return cls(cfg, kv, torch.zeros_like(kv), raw, pooled)
+
+    def reset(self):
+        self.seq_len = 0
+
+    def clone(self):
+        return QSAState(self.cfg, self.k_cache.clone(), self.v_cache.clone(),
+                        self.indexer_k_raw.clone(), self.indexer_k_pooled.clone(), self.seq_len)
+
+    def copy_from(self, other: "QSAState"):
+        if self.cfg != other.cfg:
+            raise ValueError("Incompatible QSA state configurations")
+        n = other.seq_len
+        if type(n) is not int or not 0 <= n <= self.cfg.max_seq_len:
+            raise ValueError("Invalid source sequence length")
+        self.k_cache[:n].copy_(other.k_cache[:n])
+        self.v_cache[:n].copy_(other.v_cache[:n])
+        self.indexer_k_raw[:n].copy_(other.indexer_k_raw[:n])
+        pools = n // self.cfg.compress_ratio
+        self.indexer_k_pooled[:pools].copy_(other.indexer_k_pooled[:pools])
+        self.seq_len = n
+
+
+def _packed_linear(linear, x):
+    # Both ResidentV3 backends accept at most 128 rows per invocation.
+    if len(x) <= 128:
+        return linear(x)
+    return torch.cat([linear(chunk) for chunk in x.split(128)])
+
+
+@dataclass
+class Qwen4QSA:
+    cfg: QSAConfig
+    proj_q: Callable
+    proj_k: Callable
+    proj_v: Callable
+    proj_o: Callable
+    proj_index_q: Callable
+    proj_index_k: Callable
+    attn_q_norm: torch.Tensor
+    attn_k_norm: torch.Tensor
+    index_q_norm: torch.Tensor
+    index_k_norm: torch.Tensor
+    _inv_freq: torch.Tensor = field(init=False, repr=False)
+
+    def __post_init__(self):
+        for weight, width in ((self.attn_q_norm, self.cfg.head_dim),
+                              (self.attn_k_norm, self.cfg.head_dim),
+                              (self.index_q_norm, self.cfg.indexer_head_dim),
+                              (self.index_k_norm, self.cfg.indexer_head_dim)):
+            if weight.shape != (width,) or weight.device != self.attn_q_norm.device:
+                raise ValueError("Invalid QSA normalization weight shape or device")
+        dim = self.cfg.rotary_dim
+        lanes = torch.arange(0, dim, 2, dtype=torch.float32, device=self.attn_q_norm.device)
+        self._inv_freq = self.cfg.rope_theta ** (-lanes / dim)
+
+    @classmethod
+    def from_resident(cls, resident, layer=3, *, max_seq_len=1024, kv_dtype=torch.float16):
+        if type(layer) is not int or not 0 <= layer < 40 or layer % 4 != 3:
+            raise ValueError("Expected a Qwen4 QSA layer (3, 7, ..., 39)")
+        cfg = QSAConfig(max_seq_len=max_seq_len, kv_dtype=kv_dtype)
+        prefix = f"blk.{layer}."
+
+        device = resident.dense[prefix + "attn_q_norm.weight"].device
+        if device.type == "meta":
+            raise ValueError("QSA weights must be materialized")
+
+        def dense(key, shape):
+            name = prefix + key + ".weight"
+            weight = resident.dense[name]
+            if weight.shape != shape or not weight.is_floating_point() or weight.device != device:
+                raise ValueError(f"{name} must be floating point with shape {shape} on {device}")
+            return weight.float()
+
+        def packed(key, input_width, output_width):
+            name = prefix + key + ".weight"
+            bank = resident.bank
+            if bank is not None:
+                dims = bank.ts[name].dims
+                if hasattr(bank, "idx") and name not in bank.idx:
+                    raise KeyError(name)
+                owner = bank
+                linear = partial(bank.linear, name)
+            else:
+                linear = resident.separate[name]
+                dims = (linear.k, linear.n)
+                owner = linear
+            expected = (input_width, output_width)
+            if dims != expected:
+                raise ValueError(f"{name} must have packed dimensions {expected}, got {dims}")
+            # ResidentV3 exposes the device on the backend. Standalone callables
+            # without backend metadata inherit the dense weights' device.
+            backend = getattr(owner, "backend", owner)
+            if torch.device(getattr(backend, "device", device)) != device:
+                raise ValueError(f"{name} must be on {device}")
+            return partial(_packed_linear, linear)
+
+        hidden = cfg.hidden_size
+        query_width = cfg.num_heads * cfg.head_dim
+        kv_shape = (cfg.num_kv_heads * cfg.head_dim, hidden)
+        index_width = cfg.indexer_head_dim
+        return cls(
+            cfg, packed("attn_q", hidden, 2 * query_width),
+            partial(F.linear, weight=dense("attn_k", kv_shape)),
+            partial(F.linear, weight=dense("attn_v", kv_shape)),
+            packed("attn_output", query_width, hidden),
+            partial(F.linear, weight=dense("indexer.q_proj", (cfg.indexer_n_head * index_width, hidden))),
+            partial(F.linear, weight=dense("indexer.k_proj", (index_width, hidden))),
+            dense("attn_q_norm", (cfg.head_dim,)), dense("attn_k_norm", (cfg.head_dim,)),
+            dense("indexer.q_norm", (index_width,)), dense("indexer.k_norm", (index_width,)),
+        )
+
+    @staticmethod
+    def _project(linear, x, width):
+        result = linear(x)
+        if result.shape != (len(x), width) or result.device != x.device:
+            raise ValueError(f"Expected projection [T, {width}] on {x.device}")
+        return result
+
+    def _norm_rope(self, x, weight, positions):
+        x = F.rms_norm(x.float(), (x.size(-1),), weight.float(), self.cfg.eps)
+        angles = positions[:, None, None] * self._inv_freq
+        dim = self.cfg.rotary_dim
+        rotated = apply_rotary_emb(x[..., :dim], angles.cos(), angles.sin())
+        return torch.cat((rotated, x[..., dim:]), dim=-1)
+
+    def _pool(self, state, raw, end):
+        ratio = self.cfg.compress_ratio
+        first = state.seq_len // ratio
+        count = end // ratio
+        # Carry the incomplete group from the preceding call into the first new pool.
+        members = torch.cat((state.indexer_k_raw[first * ratio:state.seq_len], raw))
+        groups = members[:(count - first) * ratio].reshape(count - first, ratio, raw.size(-1))
+        starts = torch.arange(first, count, device=raw.device) * ratio
+        new = self._norm_rope(groups.mean(dim=1, keepdim=True), self.index_k_norm, starts)
+        return torch.cat((state.indexer_k_pooled[:first], new.squeeze(1)))
+
+    def _select(self, query, pooled, positions, end):
+        ratio = self.cfg.compress_ratio
+        scores = (query @ pooled.T).relu_().sum(dim=1) / math.sqrt(self.cfg.indexer_head_dim)
+        blocks = torch.arange(len(pooled), device=query.device)
+        scores.masked_fill_((blocks + 1) * ratio > positions[:, None] + 1, -torch.inf)
+        n_top = min(len(pooled), self.cfg.indexer_top_k // ratio)
+        # Resolve ties in block order, independent of the number of future pools.
+        top = scores.argsort(dim=1, descending=True, stable=True)[:, :n_top]
+        picked = torch.zeros_like(scores, dtype=torch.bool)
+        picked.scatter_(1, top, scores.gather(1, top).isfinite())
+        selected = picked.repeat_interleave(ratio, dim=1)
+        selected = F.pad(selected, (0, end - selected.size(1)))
+        cells = torch.arange(end, device=query.device)
+        tail_start = ((positions + 1) // ratio * ratio)[:, None]
+        selected |= (cells >= tail_start) & (cells <= positions[:, None])
+        mask = scores.new_full((len(query), end), -torch.inf)
+        return scores, top, mask.masked_fill_(selected, 0.0)
+
+    @torch.no_grad()
+    def forward(self, x, state: QSAState, *, positions=None, return_intermediates=False):
+        """Append a contiguous chunk and optionally return (output, trace)."""
+        cfg = self.cfg
+        if state.cfg != cfg or x.device != state.k_cache.device or x.device != self._inv_freq.device:
+            raise ValueError("QSA configuration or device mismatch")
+        if x.ndim != 2 or x.size(1) != cfg.hidden_size or not len(x) or not x.is_floating_point():
+            raise ValueError("Expected floating point input [T, hidden_size] with T > 0")
+        start = state.seq_len
+        if type(start) is not int or start < 0:
+            raise ValueError("Invalid QSA sequence length")
+        end = start + len(x)
+        if end > cfg.max_seq_len:
+            raise ValueError(f"Sequence length {end} exceeds max_seq_len={cfg.max_seq_len}")
+        pos = torch.arange(start, end, device=x.device)
+        if positions is not None:
+            supplied = torch.as_tensor(positions, device=x.device)
+            if supplied.dtype not in (torch.int32, torch.int64) or not torch.equal(supplied, pos):
+                raise ValueError("positions must be contiguous and start at state.seq_len")
+
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x = x.detach().float().contiguous()
+            raw = self._project(self.proj_index_k, x, cfg.indexer_head_dim).float()
+            pooled = self._pool(state, raw, end)
+            index_q = self._project(self.proj_index_q, x, cfg.indexer_n_head * cfg.indexer_head_dim)
+            index_q = index_q.reshape(len(x), cfg.indexer_n_head, cfg.indexer_head_dim)
+            index_q = self._norm_rope(index_q, self.index_q_norm, pos)
+            scores, top, mask = self._select(index_q, pooled, pos, end)
+
+            full = self._project(self.proj_q, x, cfg.num_heads * 2 * cfg.head_dim)
+            q, gate = full.reshape(len(x), cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
+            q = self._norm_rope(q, self.attn_q_norm, pos)
+            shape = (len(x), cfg.num_kv_heads, cfg.head_dim)
+            kv_width = cfg.num_kv_heads * cfg.head_dim
+            k = self._project(self.proj_k, x, kv_width).reshape(shape)
+            k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
+            v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
+            keys = torch.cat((state.k_cache[:start], k)).float().transpose(0, 1)
+            values = torch.cat((state.v_cache[:start], v)).float().transpose(0, 1)
+            # Broadcast each KV head across its contiguous group of query heads.
+            grouped = q.transpose(0, 1).reshape(cfg.num_kv_heads, -1, len(x), cfg.head_dim)
+            logits = grouped @ keys[:, None].transpose(-2, -1)
+            logits.mul_(1 / math.sqrt(cfg.head_dim)).add_(mask)
+            attended = logits.softmax(dim=-1) @ values[:, None]
+            attended = attended.reshape(cfg.num_heads, len(x), cfg.head_dim).transpose(0, 1)
+            gated = (attended * gate.float().sigmoid()).flatten(1).contiguous()
+            out = self._project(self.proj_o, gated, cfg.hidden_size)
+
+        # Stage all projections and attention before writing any state.
+        state.k_cache[start:end].copy_(k)
+        state.v_cache[start:end].copy_(v)
+        state.indexer_k_raw[start:end].copy_(raw)
+        first = start // cfg.compress_ratio
+        state.indexer_k_pooled[first:len(pooled)].copy_(pooled[first:])
+        state.seq_len = end
+        if return_intermediates:
+            return out, dict(indexer_k_raw=raw, indexer_q=index_q, indexer_k=pooled,
+                             indexer_score=scores, indexer_top_k=top, indexer_sel=mask,
+                             q_qsa=q, attn_output=out)
+        return out
+
+    __call__ = forward
