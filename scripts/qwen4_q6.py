@@ -114,7 +114,7 @@ def verify_release(data):
 
 
 def moe_totals(rows):
-    totals = {key: sum(row[key] for row in rows) for key in rows[0]}
+    totals = {key: sum(row[key] for row in rows) for key in rows[0] if key != "hit_rate"}
     lookups = totals["hits"] + totals["misses"]
     totals["hit_rate"] = totals["hits"] / lookups if lookups else None
     return totals
