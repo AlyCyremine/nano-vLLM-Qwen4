@@ -22,15 +22,11 @@ import torch
 
 import qwen4_q5 as q5
 from qwen4_q5 import cli, check, snapshot
-from nanovllm.engine.memory_plan import MIB, MemoryPlan
-from nanovllm.models.qwen4_q6 import _expert_budgets
-from nanovllm.weights.q6_bridge import Q6PackedBank
+from nanovllm.engine.memory_plan import MIB
+from nanovllm.weights.q6_bridge import Q6PackedBank, plan_q6_memory
 from nanovllm.weights.manifest import LOCK, REV, WeightStore
 
-DLL_HASHES = {
-    **q5.DLL_HASHES,
-    "q6_bridge.dll": "a0658526df8ba58716fba60fd5196e60b2b47db4df07cb89e406b9be5c168b21",
-}
+DLL_HASHES = cli.BRIDGE_SHA256.copy()
 POLICIES = ("static-b", "static-gpu-layers", "dynamic-cache")
 LENGTHS = (32, 128, 513, 960)
 METRICS = ("total_ms", "ttft_ms", "first_text_ms", "prefill_ms",
@@ -212,14 +208,9 @@ class Benchmark:
         started = perf_counter()
         try:
             with ExitStack() as stack:
-                if opts.cache_mib:
-                    initial = group["initial"]
-                    remaining = MemoryPlan.for_store(self.store).require(
-                        initial["free"], initial["host"], initial["commit"])
-                    budgets = _expert_budgets(self.store, opts.expert_policy, opts.cache_mib)
-                    required = sum(budgets.values()) + 16 * MIB
-                    if remaining < required:
-                        raise MemoryError(f"CUDA expert budget: need {required}, remaining {remaining}")
+                if opts.engine_mode == "q6":
+                    plan_q6_memory(self.store, None, group["initial"], length=opts.max_len,
+                                   expert_policy=opts.expert_policy, cache_mib=opts.cache_mib)
                 with ExitStack() as loading:
                     if opts.expert_policy == "static-gpu-layers":
                         record_preload(loading, group)

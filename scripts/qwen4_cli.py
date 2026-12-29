@@ -1,10 +1,12 @@
 """Offline Qwen4 text inference, one reusable state per process."""
 import argparse
 from contextlib import ExitStack
+import hashlib
 import json
 from pathlib import Path
 import re
 from statistics import median
+import subprocess
 import sys
 from time import perf_counter
 
@@ -15,6 +17,11 @@ from nanovllm.qwen4_config import Qwen4Spec
 from nanovllm.weights.tokenizer import Qwen4Tokenizer, render_chat
 
 VOCAB_SIZE = 248320
+BRIDGE_SHA256 = {
+    "q3_bridge.dll": "9e9e7183b370afdc1592932212a5cd074c40c6322d19b788a3960772a852ca68",
+    "q5_bridge.dll": "6736f12fa6b66d730bb40043b54ecb24e65f338ba6b972a32dad2de891f3768d",
+    "q6_bridge.dll": "a0658526df8ba58716fba60fd5196e60b2b47db4df07cb89e406b9be5c168b21",
+}
 MEDIA_IDS = {248053, 248054, 248055, 248056, 248057, 248070, 248071, 248076}
 MEDIA_MARKER = re.compile(r"<\|(?:image|video|vision|audio)[^|]*\|>", re.I)
 
@@ -38,13 +45,17 @@ def add_paths(parser, *, binary="q5_bridge.dll"):
 def build_parser():
     parser = _EngineParser(description=__doc__, allow_abbrev=False)
     add_paths(parser, binary=None)
+    parser.add_argument("--allow-unverified-binary", action="store_true",
+                        help="Allow locally rebuilt bridges with a different SHA-256")
     parser.add_argument("--engine-mode", choices=("q5", "q6"), default="q5")
     parser.add_argument("--no-fast-qsa", action="store_true")
     parser.add_argument("--max-len", type=int, default=1024)
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument("--threads", type=int, default=8)
-    parser.add_argument("--expert-policy", default="static-b")
+    parser.add_argument("--expert-policy", default="static-b",
+                        help="static-b (recommended default), Q6 static-gpu-layers or "
+                             "Q6 dynamic-cache (experimental)")
     parser.add_argument("--cache-mib", type=int, default=0)
     parser.add_argument("--prompt", action="append", default=[])
     parser.add_argument("--system")
@@ -64,6 +75,18 @@ def validate_binary(binary):
     if (not binary or binary != binary.strip() or binary in (".", "..")
             or any(c in binary for c in "/\\:\0")):
         raise ValueError("--binary requires a single DLL filename")
+
+
+def verify_bridge_binary(dll_dir, binary, *, allow_unverified=False):
+    validate_binary(binary)
+    path = (Path(dll_dir) / binary).resolve()
+    if not path.is_file():
+        raise ValueError(f"Bridge DLL not found: {path}")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    expected = BRIDGE_SHA256.get(binary.lower())
+    if expected and not allow_unverified and digest != expected:
+        raise ValueError(f"Bridge SHA-256 mismatch for {path}: actual {digest}, expected {expected}")
+    return path, digest
 
 
 def validate_ids(ids, max_len):
@@ -137,30 +160,39 @@ def load_metadata(config_dir):
 
 
 def load_model(stack, store, spec, args, *, max_len=1024, threads=8):
+    args.dll_path, args.dll_sha256 = verify_bridge_binary(
+        args.dll_dir, args.binary, allow_unverified=getattr(args, "allow_unverified_binary", False))
     import torch
     from qwen4_q2 import memory
 
     torch.set_num_threads(1)
     torch.cuda.set_device(0)
     options = {}
-    if getattr(args, "engine_mode", "q5") == "q6":
-        from nanovllm.engine.memory_plan import MIB
+    q6 = getattr(args, "engine_mode", "q5") == "q6"
+    if q6:
         from nanovllm.models.qwen4_q6 import Qwen4Q6Model as Model
-        from nanovllm.weights.q6_bridge import Q6Backend as Backend, Q6Resident as Resident
-
-        expert_gpu = None
-        if args.expert_policy != "static-b":
-            expert_gpu = stack.enter_context(Backend(
-                args.dll_dir, "cuda:0", threads, binary=args.binary, scratch_bytes=16 * MIB))
-        options.update(expert_policy=args.expert_policy, cache_mib=args.cache_mib,
-                       gpu_expert_backend=expert_gpu, fast_qsa=not args.no_fast_qsa)
+        from nanovllm.weights.q6_bridge import (Q6Backend as Backend, Q6Resident as Resident,
+                                                plan_q6_memory)
+        policy = dict(length=max_len, expert_policy=args.expert_policy, cache_mib=args.cache_mib)
+        # Match the benchmark's pre-arena check, then verify actual backend padding below.
+        plan_q6_memory(store, None, memory(), **policy)
     else:
         from nanovllm.models.qwen4_moe import Qwen4TextModel as Model
         from nanovllm.weights.grouped import GroupedBackend as Backend, ResidentV3 as Resident
 
     cpu = stack.enter_context(Backend(args.dll_dir, "cpu", threads, binary=args.binary))
     gpu = stack.enter_context(Backend(args.dll_dir, "cuda:0", threads, binary=args.binary))
-    resident = stack.enter_context(Resident(store, gpu, memory(), length=max_len))
+    mem = memory()
+    if q6:
+        budget = plan_q6_memory(store, gpu, mem, **policy)
+        expert_gpu = None
+        if budget["expert_scratch"]:
+            expert_gpu = stack.enter_context(Backend(
+                args.dll_dir, "cuda:0", threads, binary=args.binary,
+                scratch_bytes=budget["expert_scratch"]))
+        options.update(expert_policy=args.expert_policy, cache_mib=args.cache_mib,
+                       gpu_expert_backend=expert_gpu, fast_qsa=not args.no_fast_qsa)
+    resident = stack.enter_context(Resident(store, gpu, mem, length=max_len))
     model = stack.enter_context(Model.from_resident(
         store, resident, cpu, spec, max_seq_len=max_len, **options))
     torch.cuda.synchronize()
@@ -213,9 +245,29 @@ def run_request(model, tokenizer, state, prompt_ids, *, max_new_tokens=64, max_c
     return result
 
 
+def runtime_metadata(args):
+    def git(*argv):
+        return subprocess.check_output(["git", *argv], cwd=REPO, stderr=subprocess.DEVNULL,
+                                       timeout=3).strip()
+
+    try:
+        commit = git("rev-parse", "HEAD").decode("ascii")
+        dirty = bool(git("--no-optional-locks", "status", "--porcelain"))
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        commit = dirty = None
+    runtime = {key: getattr(args, key, None) for key in
+               ("engine_mode", "binary", "dll_sha256", "expert_policy", "cache_mib",
+                "threads", "prefill_chunk")}
+    path = getattr(args, "dll_path", None)
+    runtime.update(dll_path=str(path) if path else None, git_commit=commit, git_dirty=dirty,
+                   fast_qsa=runtime["engine_mode"] == "q6" and not getattr(args, "no_fast_qsa", False))
+    return runtime
+
+
 def serve(model, tokenizer, requests, args, load_s):
     state = model.new_state()
-    report = dict(load_s=load_s, requests=[])
+    runtime = runtime_metadata(args)
+    report = dict(load_s=load_s, runtime=runtime, requests=[])
     for ids in requests:
         result = run_request(model, tokenizer, state, ids, max_new_tokens=args.max_new_tokens,
                              max_context=args.max_len, prefill_chunk=args.prefill_chunk,
@@ -225,10 +277,20 @@ def serve(model, tokenizer, requests, args, load_s):
         if not args.stream:
             sys.stdout.write(result["text"])
         print(flush=True)
-        print(json.dumps(dict(load_s=load_s, **result), ensure_ascii=False), file=sys.stderr)
+        print(json.dumps(dict(load_s=load_s, runtime=runtime, **result), ensure_ascii=False),
+              file=sys.stderr)
     if args.diag_log:
         with args.diag_log.open("x", encoding="utf-8") as log:
             json.dump(report, log, ensure_ascii=False, indent=2, allow_nan=False)
+
+
+def _release_q6_workspaces():
+    # PyTorch 2.9 retains cuBLAS workspaces after the last model tensor dies.
+    import torch
+
+    clear = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+    if clear is not None and torch.cuda.is_initialized():
+        clear()
 
 
 def main(argv=None):
@@ -249,6 +311,8 @@ def main(argv=None):
 
     from nanovllm.weights.manifest import WeightStore
     with ExitStack() as stack:
+        if args.engine_mode == "q6":
+            stack.callback(_release_q6_workspaces)
         started = perf_counter()
         store = stack.enter_context(WeightStore(args.model, rehash=args.rehash))
         model, _, _ = load_model(stack, store, spec, args, max_len=args.max_len, threads=args.threads)

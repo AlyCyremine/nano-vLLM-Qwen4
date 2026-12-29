@@ -10,7 +10,7 @@ import torch
 from .bridge import Backend
 from .grouped import (I, P, S, ExpertLayer, GroupedBackend, Handle, Spec, Stats, bindings, spec, view)
 from .manifest import REV, placement
-from nanovllm.engine.memory_plan import MemoryPlan
+from nanovllm.engine.memory_plan import MIB, MemoryPlan
 
 
 class Q6Spec(C.Structure):
@@ -339,7 +339,10 @@ class _Dense(Mapping):
         t = self.tensors[name]
         raw = bytearray(self.store.rows(name, 0, t.dims[1] if len(t.dims) == 2 else 1))
         dtype = torch.bfloat16 if t.type == 30 else torch.float32
-        return torch.frombuffer(raw, dtype=dtype).reshape(t.dims[::-1]).to(self.bank.backend.device)
+        tensor = torch.frombuffer(raw, dtype=dtype).reshape(t.dims[::-1])
+        # QSA/PLE consume FP32. Preserve the source dtype for legacy bank lookups.
+        return tensor.to(device=self.bank.backend.device,
+                         dtype=dtype if name in self.bank.idx else torch.float32)
 
     def __getitem__(self, name):
         self.bank.live()
@@ -358,6 +361,24 @@ class _Dense(Mapping):
         self.tensors.clear()
 
 
+def plan_q6_memory(store, gpu, mem, *, length=1024, expert_policy="static-b", cache_mib=0):
+    """Check the full requested cache before creating the separate expert arena."""
+    plan = MemoryPlan.for_store(store, length, gpu)
+    use_gpu = expert_policy in ("static-gpu-layers", "dynamic-cache")
+    if (type(cache_mib) is not int
+            or (use_gpu and not 1 <= cache_mib <= 2048)
+            or (not use_gpu and (expert_policy != "static-b" or cache_mib != 0))):
+        raise ValueError("Invalid Q6 expert policy/cache combination")
+    expert_budget = cache_mib * MIB
+    expert_scratch = 16 * MIB if use_gpu else 0
+    total_vram_need = sum(plan.items().values()) + expert_budget + expert_scratch
+    remaining = plan.require(mem["free"], mem["host"], mem["commit"])
+    if remaining < expert_budget + expert_scratch:
+        raise MemoryError(f"CUDA expert budget: need {total_vram_need}, available {mem['free']}")
+    return dict(plan=plan, expert_budget=expert_budget, expert_scratch=expert_scratch,
+                total_vram_need=total_vram_need, remaining=mem["free"] - total_vram_need)
+
+
 class Q6Resident(Handle):
     def __init__(self, store, gpu, mem, length=1024):
         from nanovllm.layers.rotary_embedding import RotaryEmbedding
@@ -366,15 +387,14 @@ class Q6Resident(Handle):
         self.plan = MemoryPlan.for_store(store, length, gpu)
         self.plan.require(mem["free"], mem["host"], mem["commit"])
         self.separate, self.pools = {}, {}
+        # The model owns the actual state tensors via new_state().
+        self.pool_budgets = self.plan.pools()
         self.rope = None
         self.ptr = None
         with gpu.lock, ExitStack() as cleanup:
             self.bank = cleanup.enter_context(Q6PackedBank(store, gpu))
             self.dense = _Dense(store, self.bank)
             cleanup.callback(self.dense.clear)
-            cleanup.callback(self.pools.clear)
-            for name, size in self.plan.pools().items():
-                self.pools[name] = torch.zeros(size, dtype=torch.uint8, device=gpu.device)
             self.rope = RotaryEmbedding(256, 64, length, 10000000).to(gpu.device)
             self.ptr = self.bank.ptr
             gpu.children.add(self)
