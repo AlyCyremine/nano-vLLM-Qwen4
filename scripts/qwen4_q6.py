@@ -104,6 +104,13 @@ def release(store, backends):
     if clear_workspaces is not None:
         clear_workspaces()
     torch.cuda.empty_cache()
+    if not store.leases and hasattr(C, "windll"):
+        # Return clean read-only mmap pages to Windows Standby so subsequent
+        # in-process sessions see realistic available RAM without losing warmth.
+        k = C.windll.kernel32
+        k.GetCurrentProcess.restype = C.c_void_p
+        k.SetProcessWorkingSetSize.argtypes = [C.c_void_p, C.c_size_t, C.c_size_t]
+        k.SetProcessWorkingSetSize(C.c_void_p(k.GetCurrentProcess()), C.c_size_t(-1), C.c_size_t(-1))
     return dict(snapshot(), leases=store.leases, children=sum(len(b.children) for b in backends),
                 arenas=sum(bool(b.arena) for b in backends))
 
