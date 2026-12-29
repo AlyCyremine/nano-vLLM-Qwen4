@@ -341,7 +341,7 @@ class Qwen4QSA:
 
     @torch.no_grad()
     def forward(self, x, state: QSAState, *, positions=None, return_intermediates=False,
-                fast_path: bool = False, sparse_decode: bool = True, chunked_attn: bool = True):
+                fast_path: bool = False, sparse_decode: bool = True, chunked_attn: bool = False):
         """Append a contiguous chunk and optionally return (output, trace)."""
         cfg = self.cfg
         if state.cfg != cfg or x.device != state.k_cache.device or x.device != self._inv_freq.device:

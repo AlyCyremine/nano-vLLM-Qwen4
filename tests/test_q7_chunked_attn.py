@@ -172,7 +172,7 @@ class ChunkTests(unittest.TestCase):
         a, b = [QSAState.zeros(model.cfg, "cpu") for _ in range(2)]
         for part in x.split(128):
             dense = model(part, b, chunked_attn=False)
-            self.close(model(part, a), dense)
+            self.close(model(part, a, chunked_attn=True), dense)
             self.live(a, b)
 
     def test_cross_top_k(self):
@@ -204,13 +204,14 @@ class ChunkTests(unittest.TestCase):
             model, x = self.fixture(600, device, compact_index_raw=compact)
             state = QSAState.zeros(model.cfg, device)
             for part in x[:519].split(128):
-                model(part, state)
+                model(part, state, chunked_attn=True)
             saved = state.clone()
             with patch.object(model, failure, side_effect=RuntimeError("interrupted")):
                 with self.assertRaisesRegex(RuntimeError, "interrupted"):
-                    model(-x[519:], state)
+                    model(-x[519:], state, chunked_attn=True)
             self.live(state, saved)
-            base.bits(model(x[519:], state), model(x[519:], saved))
+            base.bits(model(x[519:], state, chunked_attn=True),
+                      model(x[519:], saved, chunked_attn=True))
             self.live(state, saved)
 
     def test_empty_blocks_and_extremes(self):

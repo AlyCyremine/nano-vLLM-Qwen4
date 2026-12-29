@@ -83,7 +83,7 @@ class CliTests(unittest.TestCase):
             self.parse("--engine-mode", "q6", "--diag-log", str(path))
             path.touch()
             invalid = [
-                ["--enable-mtp"], ["--image"], ["--video", "v.mp4"], ["--max-len", "8193"],
+                ["--enable-mtp"], ["--image"], ["--video", "v.mp4"], ["--max-len", "32769"],
                 ["--expert-policy", "gpu-cache"], ["--cache-mib", "1"],
                 ["--prefill-chunk", "0"], ["--prefill-chunk", "257"],
                 ["--diag-log", str(path)], ["--diag-log", tmp],
