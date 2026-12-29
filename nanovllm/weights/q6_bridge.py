@@ -150,7 +150,7 @@ class Q6PackedBank(Handle):
             raw = view(store, t)
             dtype = t.type
             if dtype == 30:
-                # Match PyTorch's FP32 projection without rounding activations to BF16.
+                # Expand BF16 weight bits into F32 storage by zeroing the low 16 bits.
                 raw = raw.view(np.uint16).astype(np.uint32)
                 raw <<= 16
                 dtype = 0

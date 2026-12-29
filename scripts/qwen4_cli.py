@@ -86,8 +86,8 @@ def validate_args(args):
     max_chunk = 256 if q6 else 128
     if not 1 <= args.prefill_chunk <= max_chunk:
         raise ValueError(f"--prefill-chunk must be in 1..{max_chunk}")
-    if args.max_new_tokens < 0 or args.threads < 1:
-        raise ValueError("--max-new-tokens must be nonnegative and --threads must be positive")
+    if args.max_new_tokens < 0 or not 1 <= args.threads <= 64:
+        raise ValueError("--max-new-tokens must be nonnegative and --threads must be in 1..64")
     if args.expert_policy == "static-b":
         if args.cache_mib != 0:
             raise ValueError("static-b requires --cache-mib 0")
