@@ -19,17 +19,27 @@ MEDIA_IDS = {248053, 248054, 248055, 248056, 248057, 248070, 248071, 248076}
 MEDIA_MARKER = re.compile(r"<\|(?:image|video|vision|audio)[^|]*\|>", re.I)
 
 
-def add_paths(parser):
+class _EngineParser(argparse.ArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, remaining = super().parse_known_args(args, namespace)
+        if parsed.binary is None:
+            parsed.binary = f"{parsed.engine_mode}_bridge.dll"
+        return parsed, remaining
+
+
+def add_paths(parser, *, binary="q5_bridge.dll"):
     parser.add_argument("--model", type=Path)
     parser.add_argument("--config-dir", type=Path)
     parser.add_argument("--dll-dir", type=Path)
-    parser.add_argument("--binary", default="q5_bridge.dll")
+    parser.add_argument("--binary", default=binary)
     parser.add_argument("--rehash", action="store_true")
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    add_paths(parser)
+    parser = _EngineParser(description=__doc__, allow_abbrev=False)
+    add_paths(parser, binary=None)
+    parser.add_argument("--engine-mode", choices=("q5", "q6"), default="q5")
+    parser.add_argument("--no-fast-qsa", action="store_true")
     parser.add_argument("--max-len", type=int, default=1024)
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--max-new-tokens", type=int, default=64)
@@ -72,15 +82,26 @@ def validate_args(args):
         raise ValueError("--image and --video are unsupported")
     if not 2 <= args.max_len <= 1024:
         raise ValueError("--max-len must be in 2..1024")
-    if not 1 <= args.prefill_chunk <= 128:
-        raise ValueError("--prefill-chunk must be in 1..128")
+    q6 = args.engine_mode == "q6"
+    max_chunk = 256 if q6 else 128
+    if not 1 <= args.prefill_chunk <= max_chunk:
+        raise ValueError(f"--prefill-chunk must be in 1..{max_chunk}")
     if args.max_new_tokens < 0 or args.threads < 1:
         raise ValueError("--max-new-tokens must be nonnegative and --threads must be positive")
-    if args.expert_policy != "static-b":
-        raise ValueError("Only --expert-policy static-b is supported")
-    if args.cache_mib != 0:
-        raise ValueError("static-b requires --cache-mib 0")
+    if args.expert_policy == "static-b":
+        if args.cache_mib != 0:
+            raise ValueError("static-b requires --cache-mib 0")
+    elif q6 and args.expert_policy in ("static-gpu-layers", "dynamic-cache"):
+        if not 0 < args.cache_mib <= 2048:
+            raise ValueError("GPU experts require --cache-mib in 1..2048")
+    else:
+        raise ValueError(f"Unsupported --expert-policy for {args.engine_mode}")
     validate_binary(args.binary)
+    if args.diag_log is not None:
+        if not args.diag_log.parent.is_dir():
+            raise ValueError("--diag-log parent directory does not exist")
+        if args.diag_log.exists():
+            raise ValueError("Existing --diag-log path")
     if not (args.prompt or args.ids or args.ids_file):
         raise ValueError("Specify --prompt, --ids or --ids-file")
     if any(not prompt.strip() for prompt in args.prompt):
@@ -118,16 +139,30 @@ def load_metadata(config_dir):
 def load_model(stack, store, spec, args, *, max_len=1024, threads=8):
     import torch
     from qwen4_q2 import memory
-    from nanovllm.models.qwen4_moe import Qwen4TextModel
-    from nanovllm.weights.grouped import GroupedBackend, ResidentV3
 
     torch.set_num_threads(1)
     torch.cuda.set_device(0)
-    cpu = stack.enter_context(GroupedBackend(args.dll_dir, "cpu", threads, binary=args.binary))
-    gpu = stack.enter_context(GroupedBackend(args.dll_dir, "cuda:0", threads, binary=args.binary))
-    resident = stack.enter_context(ResidentV3(store, gpu, memory(), length=max_len))
-    model = stack.enter_context(Qwen4TextModel.from_resident(
-        store, resident, cpu, spec, max_seq_len=max_len))
+    options = {}
+    if getattr(args, "engine_mode", "q5") == "q6":
+        from nanovllm.engine.memory_plan import MIB
+        from nanovllm.models.qwen4_q6 import Qwen4Q6Model as Model
+        from nanovllm.weights.q6_bridge import Q6Backend as Backend, Q6Resident as Resident
+
+        expert_gpu = None
+        if args.expert_policy != "static-b":
+            expert_gpu = stack.enter_context(Backend(
+                args.dll_dir, "cuda:0", threads, binary=args.binary, scratch_bytes=16 * MIB))
+        options.update(expert_policy=args.expert_policy, cache_mib=args.cache_mib,
+                       gpu_expert_backend=expert_gpu, fast_qsa=not args.no_fast_qsa)
+    else:
+        from nanovllm.models.qwen4_moe import Qwen4TextModel as Model
+        from nanovllm.weights.grouped import GroupedBackend as Backend, ResidentV3 as Resident
+
+    cpu = stack.enter_context(Backend(args.dll_dir, "cpu", threads, binary=args.binary))
+    gpu = stack.enter_context(Backend(args.dll_dir, "cuda:0", threads, binary=args.binary))
+    resident = stack.enter_context(Resident(store, gpu, memory(), length=max_len))
+    model = stack.enter_context(Model.from_resident(
+        store, resident, cpu, spec, max_seq_len=max_len, **options))
     torch.cuda.synchronize()
     return model, cpu, gpu
 
@@ -201,10 +236,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         fixed = validate_args(args)
-        if args.diag_log and not args.diag_log.parent.is_dir():
-            raise ValueError("--diag-log parent directory does not exist")
-        if args.diag_log and args.diag_log.exists():
-            raise ValueError("Existing --diag-log path")
         resolve_paths(args)
         spec, tokenizer = load_metadata(args.config_dir)
         requests = [tokenizer.encode(render_chat(prompt, system=args.system,

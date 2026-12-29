@@ -116,6 +116,8 @@ def _overlap(a, b):
 
 
 class Q6PackedBank(Handle):
+    max_batch = 256
+
     def __init__(self, store, gpu):
         if not isinstance(gpu, Q6Backend) or not gpu.gpu:
             raise ValueError("Expected a CUDA Q6Backend")

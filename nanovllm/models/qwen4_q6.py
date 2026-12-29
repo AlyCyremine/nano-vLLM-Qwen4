@@ -1,0 +1,391 @@
+"""Single-sequence Qwen4 inference with fused Q6 GDN and MoE layers."""
+from contextlib import ExitStack
+from time import perf_counter
+
+import torch
+from torch import nn
+
+from nanovllm.engine.memory_plan import MIB
+from nanovllm.layers.hyper_connection import hc_init
+from nanovllm.layers.ple import PLEState, Qwen4PLE
+from nanovllm.layers.qsa import QSAState, Qwen4QSA
+from nanovllm.layers.qwen4_gdn import GDNState
+from nanovllm.models.qwen4_moe import Qwen4FullState, _forced_step, _token_ids
+from nanovllm.models.qwen4_unit import _check_cancel
+from nanovllm.qwen4_config import Qwen4Spec
+from nanovllm.weights.q6_bridge import Q6Backend, Q6ExpertLayer, Q6Resident
+
+
+_TOPOLOGY = Qwen4Spec(("GDN", "GDN", "GDN", "QSA") * 10, 256, 8, 512, (2,))
+_GDN = tuple(i for i, kind in enumerate(_TOPOLOGY.layers) if kind == "GDN")
+_QSA = tuple(i for i, kind in enumerate(_TOPOLOGY.layers) if kind == "QSA")
+
+
+def _check_chunk(size):
+    if type(size) is not int or not 1 <= size <= 256:
+        raise ValueError("Chunk size must be an integer in 1..256")
+
+
+def _expert_budgets(store, policy, cache_mib):
+    if type(cache_mib) is not int:
+        raise ValueError("Expected an integer cache_mib")
+    if policy == "static-b":
+        if cache_mib != 0:
+            raise ValueError("static-b requires cache_mib=0")
+        return {}
+    if policy not in ("static-gpu-layers", "dynamic-cache"):
+        raise ValueError("Unsupported Q6 expert policy")
+    if not 0 < cache_mib <= 2048:
+        raise ValueError("GPU experts require cache_mib in 1..2048")
+
+    remaining = cache_mib * MIB
+    per_layer = remaining // 40
+    budgets = {}
+    for i in range(40):
+        stride = sum(store.tensors[f"blk.{i}.ffn_{part}_exps.weight"].expert_stride
+                     for part in ("gate", "up", "down"))
+        if policy == "dynamic-cache":
+            if per_layer < 8 * stride:
+                raise ValueError(f"dynamic-cache requires at least 8 experts per layer (blk.{i})")
+            budgets[i] = min(per_layer, 256 * stride)
+        elif remaining >= 256 * stride:
+            budgets[i] = 256 * stride
+            remaining -= budgets[i]
+    if not budgets:
+        raise ValueError("static-gpu-layers budget cannot fit one full expert layer")
+    return budgets
+
+
+class _Profile:
+    """Queue event pairs on the inference stream and resolve them after the final check."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.events = []
+        self.stats = []
+        self.started = perf_counter()
+
+    def measure(self, key, fn, *args, **kwargs):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record(self.stream)
+        value = fn(*args, **kwargs)
+        end.record(self.stream)
+        self.events.append((key, start, end))
+        return value
+
+    def finish(self, ple_reads, read_bytes):
+        timings = dict(embed_ms=0., ple_ms=0., gdn_moe_ms=0., qsa_hc_ms=0.,
+                       qsa_attn_ms=0., qsa_post_moe_ms=0., head_ms=0.,
+                       total_ms=(perf_counter() - self.started) * 1000,
+                       moe_stats=self.stats, ple_reads=ple_reads, read_bytes=read_bytes)
+        for key, start, end in self.events:
+            timings[key] += start.elapsed_time(end)
+        return timings
+
+
+class Qwen4Q6Model(nn.Module):
+    def __init__(self, store, bank, ple, qsa, expert_policy, fast_qsa):
+        super().__init__()
+        self._store = store
+        self.bank = bank
+        self.ple = ple
+        self.qsa = qsa
+        self.fast_qsa = fast_qsa
+        self._expert_policy = expert_policy
+        self.experts = {}
+        self._handles = ExitStack()
+        self._gpu_layers = ()
+        self._gpu_expert_bytes = 0
+        self._expert_slots = {}
+
+    @property
+    def expert_policy(self):
+        return self._expert_policy
+
+    @property
+    def gpu_layers(self):
+        return self._gpu_layers
+
+    @property
+    def gpu_expert_bytes(self):
+        return self._gpu_expert_bytes
+
+    @property
+    def expert_slots(self):
+        return self._expert_slots.copy()
+
+    @classmethod
+    def from_resident(cls, store, resident, cpu_backend, spec, *, max_seq_len=1024,
+                      kv_dtype=torch.float16, expert_policy="static-b", cache_mib=0,
+                      gpu_expert_backend=None, fast_qsa=True):
+        if not isinstance(resident, Q6Resident) or resident.bank.store is not store:
+            raise ValueError("Expected a Q6Resident for this store")
+        if spec != _TOPOLOGY or spec.ple_indices != (1,):
+            raise ValueError("Expected 30 GDN and 10 QSA layers with PLE at blk.1 and Top-8 of 256")
+        if not isinstance(cpu_backend, Q6Backend) or cpu_backend.gpu:
+            raise ValueError("Expected a CPU Q6Backend")
+        if type(fast_qsa) is not bool:
+            raise ValueError("Expected a boolean fast_qsa")
+        if (expert_policy in ("static-gpu-layers", "dynamic-cache")
+                and (not isinstance(gpu_expert_backend, Q6Backend) or not gpu_expert_backend.gpu
+                     or gpu_expert_backend is resident.backend
+                     or gpu_expert_backend.device != resident.backend.device)):
+            raise ValueError("GPU experts require a separate CUDA Q6Backend on the resident device")
+        budgets = _expert_budgets(store, expert_policy, cache_mib)
+        resident.live()
+        ple = Qwen4PLE.from_resident(store, resident, layer=1)
+        # WeightStore limits lookup to 128 positions, including all PLE heads.
+        lookup = ple.lookup_fn
+        row_limit = 128 * ple.cfg.n_heads
+
+        def lookup_ple(rows):
+            if len(rows) <= row_limit:
+                return lookup(rows)
+            return torch.cat([lookup(rows[:row_limit]), lookup(rows[row_limit:])])
+
+        ple.lookup_fn = lookup_ple
+        qsa = {i: Qwen4QSA.from_resident(resident, layer=i, max_seq_len=max_seq_len,
+                                        kv_dtype=kv_dtype) for i in _QSA}
+        model = cls(store, resident.bank, ple, qsa, expert_policy, fast_qsa)
+        with ExitStack() as handles:
+            for i in range(40):
+                backend = gpu_expert_backend if i in budgets else cpu_backend
+                layer = handles.enter_context(Q6ExpertLayer(store, backend, i, budget=budgets.get(i, 0)))
+                model.experts[i] = layer
+                model._expert_slots[i] = layer.slots
+                if i in budgets:
+                    if layer.retain != 1:
+                        raise ValueError(f"GPU expert cache must retain entries at blk.{i}")
+                    if expert_policy == "static-gpu-layers":
+                        resident.bank.preload_experts(layer)
+                    model._gpu_expert_bytes += layer.allocated
+            model._gpu_layers = tuple(budgets)
+            model._handles = handles.pop_all()
+        return model
+
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        self._store = self.bank = self.ple = None
+        self.qsa.clear()
+        self.experts.clear()
+        self._handles.close()
+
+    def _check_open(self):
+        if self.bank is None:
+            raise RuntimeError("Qwen4 model is closed")
+        self.bank.live()
+
+    def new_state(self, device=None):
+        self._check_open()
+        target = self.bank.backend.device
+        if device is not None:
+            requested = torch.device(device)
+            if requested.type == "cuda" and requested.index is None:
+                requested = torch.device("cuda", torch.cuda.current_device())
+            if requested != target:
+                raise ValueError("State device must match the model weights")
+        return Qwen4FullState(
+            {i: GDNState.zeros(8192, 4, 32, 128, 128, target) for i in _GDN},
+            {1: PLEState.zeros(self.ple.cfg, target)},
+            {i: QSAState.zeros(self.qsa[i].cfg, target) for i in _QSA},
+        )
+
+    def _validate_state(self, state, count):
+        self._check_open()
+        if (not isinstance(state, Qwen4FullState) or type(state.seq_len) is not int
+                or state.seq_len < 0 or state.ple.keys() != {1}
+                or state.qsa.keys() != set(_QSA) or state.gdn.keys() != set(_GDN)):
+            raise ValueError("Invalid Qwen4 state")
+        for i, qsa in state.qsa.items():
+            if (qsa.cfg != self.qsa[i].cfg or qsa.seq_len != state.seq_len
+                    or state.seq_len + count > qsa.cfg.max_seq_len):
+                raise ValueError("Inconsistent or excessive sequence length")
+
+    def _counters(self):
+        return self._store.ple_reads, self._store.read_bytes
+
+    def _embed(self, chunk):
+        ids = chunk.tolist()
+        raw = bytearray()
+        for offset in range(0, len(ids), 128):
+            raw.extend(self._store.lookup("token_embd.weight", ids[offset:offset + 128]))
+        rows = torch.frombuffer(raw, dtype=torch.bfloat16).reshape(len(ids), -1)
+        embed = rows.to(device=self.ple.device, dtype=torch.float32)
+        return hc_init(embed, self.ple.cfg.hc_count)
+
+    def _run(self, ids, work, *, prefill_chunk, compute_logits=True, all_logits=False,
+             cancel=None, record_nodes=False, profile=False):
+        _check_chunk(prefill_chunk)
+        bank = self.bank
+        nodes = {}
+        if profile:
+            reads, size = self._counters()
+            trace = _Profile(torch.cuda.current_stream(bank.backend.device))
+            measure = trace.measure
+        else:
+            def measure(key, fn, *args, **kwargs):
+                return fn(*args, **kwargs)
+
+        for offset in range(0, len(ids), prefill_chunk):
+            _check_cancel(cancel)
+            chunk = ids[offset:offset + prefill_chunk]
+            hidden = measure("embed_ms", self._embed, chunk)
+            for i, experts in self.experts.items():
+                _check_cancel(cancel)
+                if i == 1:
+                    hidden = measure("ple_ms", self.ple.forward, chunk, hidden, work.ple[i],
+                                     check_finite=False)
+                if i in work.gdn:
+                    # The caller owns this private state until publication.
+                    gdn = work.gdn[i]
+                    hidden, stats = measure("gdn_moe_ms", bank.gdn_moe_layer, i, experts, hidden,
+                                            gdn.conv_state, gdn.recurrent_state, cancel=None)
+                else:
+                    x, inject = measure("qsa_hc_ms", bank.hc_mix, i, hidden, "attn")
+                    y = measure("qsa_attn_ms", self.qsa[i].forward, x, work.qsa[i],
+                                fast_path=self.fast_qsa)
+                    hidden, stats = measure("qsa_post_moe_ms", bank.qsa_post_moe_layer, i,
+                                            experts, hidden, y, inject, cancel=None)
+                _check_cancel(cancel)
+                if profile:
+                    trace.stats.append(stats)
+                if record_nodes:
+                    nodes.setdefault(f"l_last-{i}", []).append(hidden)
+            work.seq_len += len(chunk)
+            if any(s.seq_len != work.seq_len for s in work.qsa.values()):
+                raise ValueError("Inconsistent QSA sequence length")
+
+        result = hidden
+        if compute_logits:
+            selected = hidden if all_logits else hidden[-1:]
+            result = measure("head_ms", bank.head_logits, selected)
+            if result.ndim != 2 or len(result) != len(selected) or not result.size(1):
+                raise ValueError("Invalid logits")
+        # This reduction also completes the stream before querying any event pairs.
+        if not torch.isfinite(result).all():
+            raise ValueError("Non-finite Qwen4 output")
+        outputs = [result]
+        if record_nodes:
+            recorded = {name: parts[0] if len(parts) == 1 else torch.cat(parts)
+                        for name, parts in nodes.items()}
+            if compute_logits:
+                recorded["logits"] = result
+            outputs.append(recorded)
+        if profile:
+            end_reads, end_size = self._counters()
+            outputs.append(trace.finish(end_reads - reads, end_size - size))
+        _check_cancel(cancel)
+        return tuple(outputs) if len(outputs) > 1 else result
+
+    @torch.no_grad()
+    def forward_chunk(self, token_ids, state, *, compute_logits=True, all_logits=False,
+                      cancel=None, record_nodes=False, profile=False, gdn_mode="auto", chunk_size=64):
+        if gdn_mode != "auto" or chunk_size != 64:
+            raise ValueError("Q6 uses fused GDN with automatic scheduling")
+        ids = _token_ids(token_ids)
+        _check_chunk(len(ids))
+        self._validate_state(state, len(ids))
+        _check_cancel(cancel)
+        work = state.clone()
+        result = self._run(ids, work, prefill_chunk=len(ids), compute_logits=compute_logits,
+                           all_logits=all_logits, cancel=cancel, record_nodes=record_nodes,
+                           profile=profile)
+        state._publish(work)
+        return result
+
+    @torch.no_grad()
+    def prefill(self, token_ids, state, *, prefill_chunk=128, cancel=None,
+                record_nodes=False, profile=False):
+        _check_chunk(prefill_chunk)
+        ids = _token_ids(token_ids)
+        self._validate_state(state, len(ids))
+        _check_cancel(cancel)
+        work = state.clone()
+        result = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel,
+                           record_nodes=record_nodes, profile=profile)
+        state._publish(work)
+        return result
+
+    @torch.no_grad()
+    def generate(self, prompt_ids, state, *, max_new_tokens=64, max_context=1024,
+                 prefill_chunk=128, stop_token_ids=(248046, 248044), ignore_eos=False,
+                 cancel=None, on_token=None, profile=False, forced_tokens=None):
+        """Generate from the current prefix. The final emitted token is pending as the next input."""
+        _check_chunk(prefill_chunk)
+        ids = _token_ids(prompt_ids)
+        if type(max_new_tokens) is not int or max_new_tokens < 0:
+            raise ValueError("Expected nonnegative max_new_tokens")
+        if type(max_context) is not int or len(ids) >= max_context:
+            raise ValueError("Prompt must be shorter than max_context")
+        self._validate_state(state, len(ids))
+        capacity = min(max_context, *(s.cfg.max_seq_len for s in state.qsa.values()))
+        remaining = capacity - state.seq_len - len(ids)
+        if remaining <= 0:
+            raise ValueError("No context space after prompt")
+        forced = list(forced_tokens) if forced_tokens is not None else None
+        if forced:
+            forced = _token_ids(forced).tolist()
+        stops = set(stop_token_ids)
+        limit = min(remaining, max_new_tokens)
+        reason = "max_context" if remaining < max_new_tokens else "max_new_tokens"
+        if forced is not None and len(forced) < limit:
+            limit = len(forced)
+            reason = "forced_tokens"
+        result = dict(tokens=[], stop_reason=reason, early_eos=False, prefill_ms=0.,
+                      first_token_ms=0., decode_step_ms=[], decode_tok_s=0.,
+                      ple_reads=0, read_bytes=0, forced_trace=[])
+        if profile:
+            result["profile"] = []
+        if not limit:
+            return result
+
+        _check_cancel(cancel)
+        reads, size = self._counters()
+        started = perf_counter()
+        work = state.clone()
+        step_start = started
+        for step in range(limit):
+            output = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel, profile=profile)
+            if profile:
+                logits, timings = output
+                result["profile"].append(timings)
+            else:
+                logits = output
+            scores = logits[0]
+            if step == 0:
+                result["prefill_ms"] = (perf_counter() - started) * 1000
+            if forced is None:
+                token = scores.argmax().item()
+            else:
+                token = forced[step]
+                result["forced_trace"].append(_forced_step(scores, token))
+            elapsed = (perf_counter() - step_start) * 1000
+            if step == 0:
+                result["first_token_ms"] = elapsed
+            else:
+                result["decode_step_ms"].append(elapsed)
+            _check_cancel(cancel)
+            result["tokens"].append(token)
+            if on_token is not None:
+                on_token(token)
+            if not ignore_eos and token in stops:
+                result["stop_reason"] = "eos"
+                result["early_eos"] = step + 1 < limit
+                break
+            ids = torch.tensor([token], dtype=torch.int64)
+            step_start = perf_counter()
+
+        steps = result["decode_step_ms"]
+        if steps:
+            result["decode_tok_s"] = 1000 * len(steps) / sum(steps)
+        end_reads, end_size = self._counters()
+        result.update(ple_reads=end_reads - reads, read_bytes=end_size - size)
+        _check_cancel(cancel)
+        state._publish(work)
+        return result
