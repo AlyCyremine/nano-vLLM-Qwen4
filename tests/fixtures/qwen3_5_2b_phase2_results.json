@@ -1,0 +1,392 @@
+{
+  "rejection_sampling_unit": {
+    "status": "PASS",
+    "samples": 2000,
+    "tv_distance": 0.02661,
+    "expected_acc_rate": 0.614,
+    "actual_acc_rate": 0.586
+  },
+  "k0_baseline": {
+    "math_short": {
+      "num_tokens": 3,
+      "ms": 214.43,
+      "tok_s": 13.99
+    },
+    "python_fib": {
+      "num_tokens": 64,
+      "ms": 2274.31,
+      "tok_s": 28.14
+    },
+    "kv_cache_bullets": {
+      "num_tokens": 64,
+      "ms": 2258.38,
+      "tok_s": 28.34
+    }
+  },
+  "forced_rejection_rollback": {
+    "status": "PASS",
+    "accepted_on_garbage_drafts": 0,
+    "conv_state_max_abs_diff": 0.125,
+    "conv_state_cosine": 0.9999906,
+    "recurrent_state_max_abs_diff": 0.012835,
+    "recurrent_state_cosine": 0.9999979,
+    "step0_logits_cosine": 0.999826
+  },
+  "heterogeneous_batch_mtp": {
+    "status": "PASS",
+    "k": 2,
+    "batch_size": 3,
+    "total_tokens": 131,
+    "ms": 2513.01,
+    "total_tok_s": 52.13,
+    "spec_stats": {
+      "num_speculative_tokens": 2,
+      "total_verify_steps": 32,
+      "total_seq_steps": 58,
+      "total_draft_tokens": 116,
+      "total_accepted_tokens": 73,
+      "total_emitted_tokens": 131,
+      "overall_acceptance_rate": 0.6293,
+      "mean_tokens_per_step": 2.2586,
+      "conditional_acceptance_rates": [
+        0.7414,
+        0.6977
+      ]
+    }
+  },
+  "stochastic_mtp_e2e": {
+    "status": "PASS",
+    "temperature": 0.6,
+    "k": 2,
+    "spec_stats": {
+      "num_speculative_tokens": 2,
+      "total_verify_steps": 24,
+      "total_seq_steps": 40,
+      "total_draft_tokens": 80,
+      "total_accepted_tokens": 56,
+      "total_emitted_tokens": 96,
+      "overall_acceptance_rate": 0.7,
+      "mean_tokens_per_step": 2.4,
+      "conditional_acceptance_rates": [
+        0.775,
+        0.8065
+      ]
+    },
+    "sample_preview": "```python\ndef fib(n):\n    if n <= 0:\n        return []\n    if n == 1:\n        return [0]\n\n    a, b ="
+  },
+  "k_sweep": {
+    "K=1": {
+      "num_kvcache_blocks": 37,
+      "cases": {
+        "math_short": {
+          "exact_vs_k0": true,
+          "first_diff_idx": -1,
+          "num_tokens": 3,
+          "ms": 222.89,
+          "tok_s": 13.46,
+          "speedup_vs_k0": 0.962,
+          "spec_stats": {
+            "num_speculative_tokens": 1,
+            "total_verify_steps": 2,
+            "total_seq_steps": 2,
+            "total_draft_tokens": 2,
+            "total_accepted_tokens": 1,
+            "total_emitted_tokens": 3,
+            "overall_acceptance_rate": 0.5,
+            "mean_tokens_per_step": 1.5,
+            "conditional_acceptance_rates": [
+              0.5
+            ]
+          }
+        },
+        "python_fib": {
+          "exact_vs_k0": true,
+          "first_diff_idx": -1,
+          "num_tokens": 64,
+          "ms": 1735.65,
+          "tok_s": 36.87,
+          "speedup_vs_k0": 1.31,
+          "spec_stats": {
+            "num_speculative_tokens": 1,
+            "total_verify_steps": 32,
+            "total_seq_steps": 32,
+            "total_draft_tokens": 32,
+            "total_accepted_tokens": 31,
+            "total_emitted_tokens": 63,
+            "overall_acceptance_rate": 0.9688,
+            "mean_tokens_per_step": 1.9688,
+            "conditional_acceptance_rates": [
+              0.9688
+            ]
+          }
+        },
+        "kv_cache_bullets": {
+          "exact_vs_k0": false,
+          "first_diff_idx": 4,
+          "num_tokens": 64,
+          "ms": 2161.85,
+          "tok_s": 29.6,
+          "speedup_vs_k0": 1.045,
+          "spec_stats": {
+            "num_speculative_tokens": 1,
+            "total_verify_steps": 40,
+            "total_seq_steps": 40,
+            "total_draft_tokens": 40,
+            "total_accepted_tokens": 23,
+            "total_emitted_tokens": 63,
+            "overall_acceptance_rate": 0.575,
+            "mean_tokens_per_step": 1.575,
+            "conditional_acceptance_rates": [
+              0.575
+            ]
+          }
+        }
+      },
+      "peak_vram_mib": 4150.0
+    },
+    "K=2": {
+      "num_kvcache_blocks": 37,
+      "cases": {
+        "math_short": {
+          "exact_vs_k0": true,
+          "first_diff_idx": -1,
+          "num_tokens": 3,
+          "ms": 256.46,
+          "tok_s": 11.7,
+          "speedup_vs_k0": 0.836,
+          "spec_stats": {
+            "num_speculative_tokens": 2,
+            "total_verify_steps": 2,
+            "total_seq_steps": 2,
+            "total_draft_tokens": 4,
+            "total_accepted_tokens": 2,
+            "total_emitted_tokens": 4,
+            "overall_acceptance_rate": 0.5,
+            "mean_tokens_per_step": 2.0,
+            "conditional_acceptance_rates": [
+              0.5,
+              1.0
+            ]
+          }
+        },
+        "python_fib": {
+          "exact_vs_k0": true,
+          "first_diff_idx": -1,
+          "num_tokens": 64,
+          "ms": 1662.51,
+          "tok_s": 38.5,
+          "speedup_vs_k0": 1.368,
+          "spec_stats": {
+            "num_speculative_tokens": 2,
+            "total_verify_steps": 23,
+            "total_seq_steps": 23,
+            "total_draft_tokens": 46,
+            "total_accepted_tokens": 40,
+            "total_emitted_tokens": 63,
+            "overall_acceptance_rate": 0.8696,
+            "mean_tokens_per_step": 2.7391,
+            "conditional_acceptance_rates": [
+              0.9565,
+              0.8182
+            ]
+          }
+        },
+        "kv_cache_bullets": {
+          "exact_vs_k0": false,
+          "first_diff_idx": 4,
+          "num_tokens": 64,
+          "ms": 2270.0,
+          "tok_s": 28.19,
+          "speedup_vs_k0": 0.995,
+          "spec_stats": {
+            "num_speculative_tokens": 2,
+            "total_verify_steps": 32,
+            "total_seq_steps": 32,
+            "total_draft_tokens": 64,
+            "total_accepted_tokens": 31,
+            "total_emitted_tokens": 63,
+            "overall_acceptance_rate": 0.4844,
+            "mean_tokens_per_step": 1.9688,
+            "conditional_acceptance_rates": [
+              0.625,
+              0.55
+            ]
+          }
+        }
+      },
+      "peak_vram_mib": 4298.6
+    },
+    "K=3": {
+      "num_kvcache_blocks": 57,
+      "cases": {
+        "math_short": {
+          "exact_vs_k0": true,
+          "first_diff_idx": -1,
+          "num_tokens": 3,
+          "ms": 312.42,
+          "tok_s": 9.6,
+          "speedup_vs_k0": 0.686,
+          "spec_stats": {
+            "num_speculative_tokens": 3,
+            "total_verify_steps": 2,
+            "total_seq_steps": 2,
+            "total_draft_tokens": 6,
+            "total_accepted_tokens": 3,
+            "total_emitted_tokens": 5,
+            "overall_acceptance_rate": 0.5,
+            "mean_tokens_per_step": 2.5,
+            "conditional_acceptance_rates": [
+              0.5,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        "python_fib": {
+          "exact_vs_k0": true,
+          "first_diff_idx": -1,
+          "num_tokens": 64,
+          "ms": 1407.82,
+          "tok_s": 45.46,
+          "speedup_vs_k0": 1.616,
+          "spec_stats": {
+            "num_speculative_tokens": 3,
+            "total_verify_steps": 17,
+            "total_seq_steps": 17,
+            "total_draft_tokens": 51,
+            "total_accepted_tokens": 46,
+            "total_emitted_tokens": 63,
+            "overall_acceptance_rate": 0.902,
+            "mean_tokens_per_step": 3.7059,
+            "conditional_acceptance_rates": [
+              1.0,
+              0.9412,
+              0.8125
+            ]
+          }
+        },
+        "kv_cache_bullets": {
+          "exact_vs_k0": false,
+          "first_diff_idx": 4,
+          "num_tokens": 64,
+          "ms": 2707.13,
+          "tok_s": 23.64,
+          "speedup_vs_k0": 0.834,
+          "spec_stats": {
+            "num_speculative_tokens": 3,
+            "total_verify_steps": 31,
+            "total_seq_steps": 31,
+            "total_draft_tokens": 93,
+            "total_accepted_tokens": 32,
+            "total_emitted_tokens": 63,
+            "overall_acceptance_rate": 0.3441,
+            "mean_tokens_per_step": 2.0323,
+            "conditional_acceptance_rates": [
+              0.5806,
+              0.5556,
+              0.4
+            ]
+          }
+        }
+      },
+      "peak_vram_mib": 4370.5
+    },
+    "K=4": {
+      "num_kvcache_blocks": 57,
+      "cases": {
+        "math_short": {
+          "exact_vs_k0": true,
+          "first_diff_idx": -1,
+          "num_tokens": 3,
+          "ms": 324.1,
+          "tok_s": 9.26,
+          "speedup_vs_k0": 0.662,
+          "spec_stats": {
+            "num_speculative_tokens": 4,
+            "total_verify_steps": 2,
+            "total_seq_steps": 2,
+            "total_draft_tokens": 8,
+            "total_accepted_tokens": 4,
+            "total_emitted_tokens": 6,
+            "overall_acceptance_rate": 0.5,
+            "mean_tokens_per_step": 3.0,
+            "conditional_acceptance_rates": [
+              0.5,
+              1.0,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        "python_fib": {
+          "exact_vs_k0": true,
+          "first_diff_idx": -1,
+          "num_tokens": 64,
+          "ms": 1679.61,
+          "tok_s": 38.1,
+          "speedup_vs_k0": 1.354,
+          "spec_stats": {
+            "num_speculative_tokens": 4,
+            "total_verify_steps": 16,
+            "total_seq_steps": 16,
+            "total_draft_tokens": 64,
+            "total_accepted_tokens": 47,
+            "total_emitted_tokens": 63,
+            "overall_acceptance_rate": 0.7344,
+            "mean_tokens_per_step": 3.9375,
+            "conditional_acceptance_rates": [
+              1.0,
+              0.8125,
+              0.8462,
+              0.6364
+            ]
+          }
+        },
+        "kv_cache_bullets": {
+          "exact_vs_k0": false,
+          "first_diff_idx": 4,
+          "num_tokens": 64,
+          "ms": 2908.03,
+          "tok_s": 22.01,
+          "speedup_vs_k0": 0.777,
+          "spec_stats": {
+            "num_speculative_tokens": 4,
+            "total_verify_steps": 30,
+            "total_seq_steps": 30,
+            "total_draft_tokens": 120,
+            "total_accepted_tokens": 33,
+            "total_emitted_tokens": 63,
+            "overall_acceptance_rate": 0.275,
+            "mean_tokens_per_step": 2.1,
+            "conditional_acceptance_rates": [
+              0.5667,
+              0.5294,
+              0.4444,
+              0.75
+            ]
+          }
+        }
+      },
+      "peak_vram_mib": 4445.5
+    }
+  },
+  "chunked_prefill_mtp": {
+    "status": "PASS",
+    "chunk_size": 16,
+    "max_state_slots": 2,
+    "spec_stats": {
+      "num_speculative_tokens": 2,
+      "total_verify_steps": 36,
+      "total_seq_steps": 59,
+      "total_draft_tokens": 118,
+      "total_accepted_tokens": 73,
+      "total_emitted_tokens": 132,
+      "overall_acceptance_rate": 0.6186,
+      "mean_tokens_per_step": 2.2373,
+      "conditional_acceptance_rates": [
+        0.7288,
+        0.6977
+      ]
+    }
+  }
+}

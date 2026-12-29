@@ -25,8 +25,9 @@ class RotaryEmbedding(nn.Module):
     ) -> None:
         super().__init__()
         self.head_size = head_size
-        assert rotary_dim == head_size
-        inv_freq = 1.0 / (base**(torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim))
+        self.rotary_dim = rotary_dim
+        assert 0 < rotary_dim <= head_size and rotary_dim % 2 == 0
+        inv_freq = 1.0 / (base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim))
         t = torch.arange(max_position_embeddings, dtype=torch.float)
         freqs = torch.einsum("i,j -> ij", t, inv_freq)
         cos = freqs.cos()
@@ -34,7 +35,6 @@ class RotaryEmbedding(nn.Module):
         cache = torch.cat((cos, sin), dim=-1).unsqueeze_(1)
         self.register_buffer("cos_sin_cache", cache, persistent=False)
 
-    @torch.compile
     def forward(
         self,
         positions: torch.Tensor,
@@ -43,12 +43,21 @@ class RotaryEmbedding(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         cos_sin = self.cos_sin_cache[positions]
         cos, sin = cos_sin.chunk(2, dim=-1)
-        query = apply_rotary_emb(query, cos, sin)
-        key = apply_rotary_emb(key, cos, sin)
+        if self.rotary_dim == self.head_size:
+            query = apply_rotary_emb(query, cos, sin)
+            key = apply_rotary_emb(key, cos, sin)
+            return query, key
+
+        q_rot, q_pass = query[..., :self.rotary_dim], query[..., self.rotary_dim:]
+        k_rot, k_pass = key[..., :self.rotary_dim], key[..., self.rotary_dim:]
+        q_rot = apply_rotary_emb(q_rot, cos, sin)
+        k_rot = apply_rotary_emb(k_rot, cos, sin)
+        query = torch.cat((q_rot, q_pass), dim=-1)
+        key = torch.cat((k_rot, k_pass), dim=-1)
         return query, key
 
 
-@lru_cache(1)
+@lru_cache(4)
 def get_rope(
     head_size: int,
     rotary_dim: int,

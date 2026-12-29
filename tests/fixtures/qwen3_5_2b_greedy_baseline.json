@@ -1,0 +1,994 @@
+{
+  "model_dir": "/mnt/c/ElyAkasia/Project/nano-vLLM-Learning/.cache/Qwen3.5-2B",
+  "download_meta": {
+    "repo_id": "Qwen/Qwen3.5-2B",
+    "revision": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+    "endpoint": "https://huggingface.co"
+  },
+  "environment": {
+    "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python": "3.11.15",
+    "torch": "2.11.0+cu128",
+    "torch_cuda": "12.8",
+    "cuda_available": true,
+    "transformers": "5.16.0",
+    "triton": "3.6.0",
+    "flash_attn": "2.8.3.post1",
+    "safetensors": "0.8.0",
+    "huggingface_hub": "1.28.0",
+    "xxhash": "installed (no __version__)",
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+      "compute_capability": "12.0",
+      "total_vram_mib": 8150.6,
+      "free_vram_mib": 7033.0,
+      "multi_processor_count": 26,
+      "bf16_supported": true
+    }
+  },
+  "config_audit": {
+    "hf_config_class": "Qwen3_5Config",
+    "architectures": [
+      "Qwen3_5ForConditionalGeneration"
+    ],
+    "model_type": "qwen3_5",
+    "tie_word_embeddings_top": true,
+    "has_vision_config": true,
+    "text_config": {
+      "attention_bias": false,
+      "attention_dropout": 0.0,
+      "attn_output_gate": true,
+      "dtype": "bfloat16",
+      "eos_token_id": 248044,
+      "full_attention_interval": 4,
+      "head_dim": 256,
+      "hidden_act": "silu",
+      "hidden_size": 2048,
+      "initializer_range": 0.02,
+      "intermediate_size": 6144,
+      "layer_types": [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention"
+      ],
+      "linear_conv_kernel_dim": 4,
+      "linear_key_head_dim": 128,
+      "linear_num_key_heads": 16,
+      "linear_num_value_heads": 16,
+      "linear_value_head_dim": 128,
+      "max_position_embeddings": 262144,
+      "mlp_only_layers": [],
+      "model_type": "qwen3_5_text",
+      "mtp_num_hidden_layers": 1,
+      "mtp_use_dedicated_embeddings": false,
+      "num_attention_heads": 8,
+      "num_hidden_layers": 24,
+      "num_key_value_heads": 2,
+      "rms_norm_eps": 1e-06,
+      "tie_word_embeddings": true,
+      "use_cache": true,
+      "vocab_size": 248320,
+      "mamba_ssm_dtype": "float32",
+      "rope_parameters": {
+        "mrope_interleaved": true,
+        "mrope_section": [
+          11,
+          11,
+          10
+        ],
+        "rope_type": "default",
+        "rope_theta": 10000000,
+        "partial_rotary_factor": 0.25
+      }
+    },
+    "layer_type_counts": {
+      "linear_attention": 18,
+      "full_attention": 6
+    }
+  },
+  "weights_audit": {
+    "safetensor_files": [
+      "model.safetensors-00001-of-00001.safetensors"
+    ],
+    "category_summary": {
+      "language_model": {
+        "tensors": 320,
+        "params": 1881825088,
+        "params_m": 1881.83,
+        "gib": 3.5052,
+        "mib": 3589.3,
+        "dtypes": {
+          "torch.bfloat16": 284,
+          "torch.float32": 36
+        }
+      },
+      "visual": {
+        "tensors": 297,
+        "params": 331416576,
+        "params_m": 331.42,
+        "gib": 0.6173,
+        "mib": 632.13,
+        "dtypes": {
+          "torch.bfloat16": 297
+        }
+      },
+      "mtp": {
+        "tensors": 15,
+        "params": 60828160,
+        "params_m": 60.83,
+        "gib": 0.1133,
+        "mib": 116.02,
+        "dtypes": {
+          "torch.bfloat16": 15
+        }
+      }
+    },
+    "mtp_tensors": [
+      {
+        "name": "mtp.fc.weight",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 16777216,
+        "abs_max": 0.3125,
+        "mean": 5.30966863152571e-05,
+        "std": 0.006383663509041071,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.input_layernorm.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 4096,
+        "abs_max": 1.1328125,
+        "mean": 0.3319206237792969,
+        "std": 0.11447914689779282,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.mlp.down_proj.weight",
+        "shape": [
+          2048,
+          6144
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 25165824,
+        "abs_max": 0.5,
+        "mean": -5.0535604714241344e-06,
+        "std": 0.010496219620108604,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.mlp.gate_proj.weight",
+        "shape": [
+          6144,
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 25165824,
+        "abs_max": 0.23046875,
+        "mean": -2.054409560514614e-05,
+        "std": 0.013481569476425648,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.mlp.up_proj.weight",
+        "shape": [
+          6144,
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 25165824,
+        "abs_max": 0.337890625,
+        "mean": 9.151299309451133e-07,
+        "std": 0.012730308808386326,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.post_attention_layernorm.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 4096,
+        "abs_max": 0.78125,
+        "mean": 0.41015276312828064,
+        "std": 0.1031559631228447,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.self_attn.k_norm.weight",
+        "shape": [
+          256
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 512,
+        "abs_max": 2.046875,
+        "mean": 0.7713251113891602,
+        "std": 0.34475234150886536,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.self_attn.k_proj.weight",
+        "shape": [
+          512,
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 2097152,
+        "abs_max": 0.1669921875,
+        "mean": 1.4686407666886225e-05,
+        "std": 0.011793980374932289,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.self_attn.o_proj.weight",
+        "shape": [
+          2048,
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 8388608,
+        "abs_max": 0.5234375,
+        "mean": 2.460542418702971e-06,
+        "std": 0.015080098994076252,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.self_attn.q_norm.weight",
+        "shape": [
+          256
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 512,
+        "abs_max": 2.4375,
+        "mean": 0.8072891235351562,
+        "std": 0.339415580034256,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.self_attn.q_proj.weight",
+        "shape": [
+          4096,
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 16777216,
+        "abs_max": 0.3203125,
+        "mean": 1.1836838893941604e-05,
+        "std": 0.015479117631912231,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.layers.0.self_attn.v_proj.weight",
+        "shape": [
+          512,
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 2097152,
+        "abs_max": 0.30859375,
+        "mean": 3.6436831578612328e-06,
+        "std": 0.026195989921689034,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.norm.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 4096,
+        "abs_max": 6.3125,
+        "mean": 2.8050971031188965,
+        "std": 0.5044692754745483,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.pre_fc_norm_embedding.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 4096,
+        "abs_max": 0.640625,
+        "mean": -0.43043196201324463,
+        "std": 0.09062495082616806,
+        "all_zero": false
+      },
+      {
+        "name": "mtp.pre_fc_norm_hidden.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16",
+        "nbytes": 4096,
+        "abs_max": 0.69921875,
+        "mean": -0.28146982192993164,
+        "std": 0.10372691601514816,
+        "all_zero": false
+      }
+    ],
+    "sample_layer0_linear_attn": [
+      {
+        "name": "model.language_model.layers.0.input_layernorm.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.linear_attn.A_log",
+        "shape": [
+          16
+        ],
+        "dtype": "torch.float32"
+      },
+      {
+        "name": "model.language_model.layers.0.linear_attn.conv1d.weight",
+        "shape": [
+          6144,
+          1,
+          4
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.linear_attn.dt_bias",
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+        "shape": [
+          16,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+        "shape": [
+          16,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+        "shape": [
+          6144,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+        "shape": [
+          2048,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.linear_attn.norm.weight",
+        "shape": [
+          128
+        ],
+        "dtype": "torch.float32"
+      },
+      {
+        "name": "model.language_model.layers.0.linear_attn.out_proj.weight",
+        "shape": [
+          2048,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.mlp.down_proj.weight",
+        "shape": [
+          2048,
+          6144
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.mlp.gate_proj.weight",
+        "shape": [
+          6144,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.mlp.up_proj.weight",
+        "shape": [
+          6144,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.0.post_attention_layernorm.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      }
+    ],
+    "sample_layer3_full_attn": [
+      {
+        "name": "model.language_model.layers.3.input_layernorm.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.mlp.down_proj.weight",
+        "shape": [
+          2048,
+          6144
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.mlp.gate_proj.weight",
+        "shape": [
+          6144,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.mlp.up_proj.weight",
+        "shape": [
+          6144,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.post_attention_layernorm.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.self_attn.k_norm.weight",
+        "shape": [
+          256
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.self_attn.k_proj.weight",
+        "shape": [
+          512,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.self_attn.o_proj.weight",
+        "shape": [
+          2048,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.self_attn.q_norm.weight",
+        "shape": [
+          256
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.self_attn.q_proj.weight",
+        "shape": [
+          4096,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.layers.3.self_attn.v_proj.weight",
+        "shape": [
+          512,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      }
+    ],
+    "non_layer_lm_keys": [
+      {
+        "name": "model.language_model.embed_tokens.weight",
+        "shape": [
+          248320,
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      },
+      {
+        "name": "model.language_model.norm.weight",
+        "shape": [
+          2048
+        ],
+        "dtype": "torch.bfloat16"
+      }
+    ],
+    "other_keys": []
+  },
+  "golden_reference": {
+    "loader_class": "AutoModelForImageTextToText",
+    "load_time_sec": 27.54,
+    "loading_info": {
+      "missing_keys": [],
+      "unexpected_keys": [],
+      "mismatched_keys": []
+    },
+    "eos_token_id": 248046,
+    "pad_token_id": 248044,
+    "vram_after_load_mib": 4221.4,
+    "peak_allocated_vram_mib": 4317.3,
+    "peak_reserved_vram_mib": 4442.0,
+    "cases": [
+      {
+        "id": "math_short",
+        "user": "Please answer with a single number only: what is 17 + 25?",
+        "max_new_tokens": 16,
+        "prompt_text": "<|im_start|>user\nPlease answer with a single number only: what is 17 + 25?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          5328,
+          4087,
+          440,
+          264,
+          3074,
+          1324,
+          1132,
+          25,
+          1092,
+          369,
+          220,
+          16,
+          22,
+          478,
+          220,
+          17,
+          20,
+          30,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "num_prompt_tokens": 30,
+        "step0_top10": [
+          {
+            "token_id": 19,
+            "token_str": "4",
+            "logit": 27.875
+          },
+          {
+            "token_id": 248068,
+            "token_str": "<think>",
+            "logit": 20.5
+          },
+          {
+            "token_id": 16,
+            "token_str": "1",
+            "logit": 19.125
+          },
+          {
+            "token_id": 20,
+            "token_str": "5",
+            "logit": 19.0
+          },
+          {
+            "token_id": 18,
+            "token_str": "3",
+            "logit": 18.5
+          },
+          {
+            "token_id": 17,
+            "token_str": "2",
+            "logit": 18.125
+          },
+          {
+            "token_id": 21,
+            "token_str": "6",
+            "logit": 17.125
+          },
+          {
+            "token_id": 12,
+            "token_str": "-",
+            "logit": 16.5
+          },
+          {
+            "token_id": 22,
+            "token_str": "7",
+            "logit": 15.625
+          },
+          {
+            "token_id": 24,
+            "token_str": "9",
+            "logit": 15.5
+          }
+        ],
+        "completion_token_ids": [
+          19,
+          17,
+          248046,
+          198,
+          248044
+        ],
+        "num_completion_tokens": 5,
+        "completion_text": "42<|im_end|>\n<|endoftext|>",
+        "prefill_ms": 194.13,
+        "total_gen_ms": 458.76,
+        "approx_decode_tok_s": 15.12
+      },
+      {
+        "id": "python_fib",
+        "user": "Write a concise Python function fib(n) that returns the first n Fibonacci numbers as a list.",
+        "max_new_tokens": 64,
+        "prompt_text": "<|im_start|>user\nWrite a concise Python function fib(n) that returns the first n Fibonacci numbers as a list.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          7734,
+          264,
+          61446,
+          12654,
+          709,
+          15336,
+          1393,
+          8,
+          421,
+          4523,
+          279,
+          1118,
+          307,
+          76938,
+          4947,
+          430,
+          264,
+          1103,
+          13,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "num_prompt_tokens": 31,
+        "step0_top10": [
+          {
+            "token_id": 71093,
+            "token_str": "```",
+            "logit": 27.375
+          },
+          {
+            "token_id": 8160,
+            "token_str": "Here",
+            "logit": 21.875
+          },
+          {
+            "token_id": 727,
+            "token_str": "def",
+            "logit": 20.625
+          },
+          {
+            "token_id": 1206,
+            "token_str": "To",
+            "logit": 19.75
+          },
+          {
+            "token_id": 9947,
+            "token_str": "Use",
+            "logit": 18.75
+          },
+          {
+            "token_id": 15947,
+            "token_str": "Using",
+            "logit": 18.25
+          },
+          {
+            "token_id": 2523,
+            "token_str": "You",
+            "logit": 18.25
+          },
+          {
+            "token_id": 3733,
+            "token_str": "There",
+            "logit": 18.0
+          },
+          {
+            "token_id": 29292,
+            "token_str": "Python",
+            "logit": 17.5
+          },
+          {
+            "token_id": 63,
+            "token_str": "`",
+            "logit": 17.25
+          }
+        ],
+        "completion_token_ids": [
+          71093,
+          12305,
+          198,
+          727,
+          15336,
+          1393,
+          1590,
+          198,
+          262,
+          413,
+          307,
+          2564,
+          220,
+          15,
+          25,
+          198,
+          285,
+          460,
+          2958,
+          198,
+          262,
+          413,
+          307,
+          606,
+          220,
+          16,
+          25,
+          198,
+          285,
+          460,
+          498,
+          15,
+          60,
+          198,
+          262,
+          264,
+          11,
+          292,
+          283,
+          220,
+          15,
+          11,
+          220,
+          16,
+          198,
+          262,
+          1067,
+          283,
+          498,
+          64,
+          60,
+          198,
+          262,
+          364,
+          696,
+          303,
+          2020,
+          7,
+          16,
+          11,
+          307,
+          1590,
+          198,
+          285
+        ],
+        "num_completion_tokens": 64,
+        "completion_text": "```python\ndef fib(n):\n    if n <= 0:\n        return []\n    if n == 1:\n        return [0]\n    a, b = 0, 1\n    result = [a]\n    for _ in range(1, n):\n       ",
+        "prefill_ms": 156.78,
+        "total_gen_ms": 2760.71,
+        "approx_decode_tok_s": 24.19
+      },
+      {
+        "id": "kv_cache_bullets",
+        "user": "Explain what KV Cache is in LLM inference in three concise bullet points.",
+        "max_new_tokens": 64,
+        "prompt_text": "<|im_start|>user\nExplain what KV Cache is in LLM inference in three concise bullet points.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          814,
+          20139,
+          1092,
+          81726,
+          18887,
+          369,
+          303,
+          436,
+          10673,
+          42903,
+          303,
+          2250,
+          61446,
+          16916,
+          3387,
+          13,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "num_prompt_tokens": 28,
+        "step0_top10": [
+          {
+            "token_id": 9,
+            "token_str": "*",
+            "logit": 25.875
+          },
+          {
+            "token_id": 12,
+            "token_str": "-",
+            "logit": 24.0
+          },
+          {
+            "token_id": 8160,
+            "token_str": "Here",
+            "logit": 22.875
+          },
+          {
+            "token_id": 16,
+            "token_str": "1",
+            "logit": 22.0
+          },
+          {
+            "token_id": 79852,
+            "token_str": "KV",
+            "logit": 20.25
+          },
+          {
+            "token_id": 332,
+            "token_str": "**",
+            "logit": 17.875
+          },
+          {
+            "token_id": 6458,
+            "token_str": "•",
+            "logit": 17.875
+          },
+          {
+            "token_id": 248068,
+            "token_str": "<think>",
+            "logit": 17.75
+          },
+          {
+            "token_id": 13962,
+            "token_str": "###",
+            "logit": 17.125
+          },
+          {
+            "token_id": 12189,
+            "token_str": "Since",
+            "logit": 16.75
+          }
+        ],
+        "completion_token_ids": [
+          9,
+          256,
+          2972,
+          10327,
+          55804,
+          92217,
+          81726,
+          18887,
+          10220,
+          279,
+          1328,
+          18509,
+          13139,
+          364,
+          1396,
+          3817,
+          7658,
+          2261,
+          264,
+          8240,
+          11,
+          10377,
+          279,
+          1558,
+          310,
+          16672,
+          1439,
+          829,
+          11147,
+          18709,
+          2663,
+          21146,
+          4370,
+          314,
+          95272,
+          3205,
+          1060,
+          1070,
+          494,
+          18211,
+          364,
+          1754,
+          491,
+          3817,
+          13,
+          198,
+          9,
+          256,
+          2972,
+          10733,
+          50748,
+          92217,
+          3113,
+          29436,
+          46142,
+          5979,
+          12197,
+          10393,
+          321,
+          6326,
+          27204,
+          11,
+          81726,
+          18887
+        ],
+        "num_completion_tokens": 64,
+        "completion_text": "*   **Memory Optimization**: KV Cache stores the key-value pairs for every token generated during a sequence, allowing the model to retrieve these pre-computed values instantly instead of recalculating them from scratch for each new token.\n*   **Speed Enhancement**: By avoiding redundant matrix multiplications and attention calculations, KV Cache",
+        "prefill_ms": 158.15,
+        "total_gen_ms": 2658.97,
+        "approx_decode_tok_s": 25.19
+      }
+    ]
+  }
+}

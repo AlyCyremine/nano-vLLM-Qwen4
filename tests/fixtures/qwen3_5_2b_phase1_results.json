@@ -1,0 +1,118 @@
+{
+  "init_and_weights": {
+    "init_sec": 36.32,
+    "loaded_tensors": 320,
+    "skipped_tensors": 312,
+    "num_kvcache_blocks": 445,
+    "max_num_state_slots": 8,
+    "kv_cache_mib": 1335.0,
+    "recurrent_states_mib": 144.0,
+    "conv_states_mib": 5.06,
+    "vram_after_init_mib": 5146.5
+  },
+  "step0_logits": [
+    {
+      "id": "math_short",
+      "ref_top1_id": 19,
+      "actual_top1_id": 19,
+      "top1_match": true,
+      "max_top10_abs_diff": 0.25,
+      "ref_top1_logit": 27.875,
+      "actual_top1_logit": 27.75
+    },
+    {
+      "id": "python_fib",
+      "ref_top1_id": 71093,
+      "actual_top1_id": 71093,
+      "top1_match": true,
+      "max_top10_abs_diff": 0.25,
+      "ref_top1_logit": 27.375,
+      "actual_top1_logit": 27.5
+    },
+    {
+      "id": "kv_cache_bullets",
+      "ref_top1_id": 9,
+      "actual_top1_id": 9,
+      "top1_match": true,
+      "max_top10_abs_diff": 0.125,
+      "ref_top1_logit": 25.875,
+      "actual_top1_logit": 25.75
+    }
+  ],
+  "single_greedy_alignment": [
+    {
+      "exact_match": true,
+      "actual_len": 3,
+      "ref_len": 3,
+      "prefix_match_len": 3,
+      "first_mismatch_idx": -1,
+      "id": "math_short",
+      "total_ms": 792.84,
+      "approx_tok_s": 3.78
+    },
+    {
+      "exact_match": false,
+      "actual_len": 64,
+      "ref_len": 64,
+      "prefix_match_len": 50,
+      "first_mismatch_idx": 50,
+      "id": "python_fib",
+      "total_ms": 2892.24,
+      "approx_tok_s": 22.13
+    },
+    {
+      "exact_match": false,
+      "actual_len": 64,
+      "ref_len": 64,
+      "prefix_match_len": 4,
+      "first_mismatch_idx": 4,
+      "id": "kv_cache_bullets",
+      "total_ms": 2616.75,
+      "approx_tok_s": 24.46
+    }
+  ],
+  "prefill_vs_decode_consistency": {
+    "decode_steps": 16,
+    "cosine_similarity": 0.999928,
+    "mean_abs_diff": 0.02788,
+    "max_abs_diff": 0.1875
+  },
+  "batch_equivalence": {
+    "status": "PASS",
+    "prefill_logits_cosine": [
+      0.999721,
+      0.999817,
+      0.999882
+    ],
+    "decode_logits_cosine": [
+      0.999929,
+      0.999686,
+      0.999786
+    ],
+    "math_short_exact": true,
+    "python_fib_vs_hf_exact": true
+  },
+  "baseline0_perf": {
+    "b1_64tok_ms": 2536.23,
+    "b1_tok_s": 25.23,
+    "b4_256tok_ms": 3278.47,
+    "b4_total_tok_s": 78.09,
+    "peak_allocated_vram_mib": 5179.9
+  },
+  "chunked_prefill_and_slot_reuse": {
+    "status": "PASS",
+    "chunk_size": 16,
+    "max_state_slots": 2,
+    "num_requests": 3,
+    "chunked_vs_full_prefill_cosine": [
+      0.999612,
+      0.999825,
+      0.999877
+    ],
+    "math_short_exact": true
+  },
+  "qwen3_regression": {
+    "status": "PASS",
+    "output_preview": " 4\n\nBut wait, what if the question is in a different language?"
+  }
+}

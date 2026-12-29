@@ -16,8 +16,12 @@ class LLMEngine:
 
     def __init__(self, model, **kwargs):
         config_fields = {field.name for field in fields(Config)}
-        config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
-        config = Config(model, **config_kwargs)
+        unknown = kwargs.keys() - config_fields
+        if unknown:
+            raise TypeError(f"Unknown engine options: {sorted(unknown)}")
+        config = Config(model, **kwargs)
+        if config.qwen4_spec is not None:
+            raise NotImplementedError("Qwen4 metadata is supported. Use the Q1 reference runner for generation.")
         Sequence.block_size = config.kvcache_block_size
         self.ps = []
         self.events = []
@@ -32,28 +36,50 @@ class LLMEngine:
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = Scheduler(config)
+        self._exited = False
         atexit.register(self.exit)
 
     def exit(self):
+        if self._exited:
+            return
+        self._exited = True
+        atexit.unregister(self.exit)
         self.model_runner.call("exit")
         del self.model_runner
         for p in self.ps:
             p.join()
 
-    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+    def _make_request(self, prompt: str | list[int], sampling_params: SamplingParams) -> Sequence:
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
-        seq = Sequence(prompt, sampling_params)
+        return Sequence(prompt, sampling_params)
+
+    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams) -> int:
+        seq = self._make_request(prompt, sampling_params)
         self.scheduler.add(seq)
+        return seq.seq_id
+
+    def cancel_request(self, seq_id: int) -> bool:
+        """Cancel a queued request between steps, including a partial prefill."""
+        return self.scheduler.cancel(seq_id)
 
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
+        if is_prefill:
+            num_tokens = sum(seq.num_scheduled_tokens for seq in seqs)
+        elif self.model_runner.config.enable_mtp: # mtp 只在 decode
+            num_tokens = -sum(len(t) for t in token_ids)
+        else:
+            num_tokens = -len(seqs)
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        # print(f"prefill={is_prefill} n_seqs={len(seqs)} tokens={num_tokens}") # Output 4 Learning
         return outputs, num_tokens
+
+    def get_spec_stats(self) -> dict | None:
+        if self.model_runner.spec_stats is None:
+            return None
+        return self.model_runner.spec_stats.to_dict()
 
     def is_finished(self):
         return self.scheduler.is_finished()
@@ -64,11 +90,13 @@ class LLMEngine:
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
     ) -> list[str]:
-        pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
-        for prompt, sp in zip(prompts, sampling_params):
-            self.add_request(prompt, sp)
+        if len(sampling_params) != len(prompts):
+            raise ValueError("Expected one SamplingParams per prompt.")
+        requests = [self._make_request(p, sp) for p, sp in zip(prompts, sampling_params)]
+        self.scheduler.add_batch(requests)
+        pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         outputs = {}
         prefill_throughput = decode_throughput = 0.
         while not self.is_finished():

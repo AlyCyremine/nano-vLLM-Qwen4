@@ -3,6 +3,7 @@ from collections import deque
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
+from nanovllm.engine.state_manager import StateManager
 
 
 class Scheduler:
@@ -10,9 +11,18 @@ class Scheduler:
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
-        self.eos = config.eos
+        self.max_model_len = config.max_model_len
+        self.stop_token_ids = getattr(config, "stop_token_ids", None) or frozenset((config.eos,))
         self.block_size = config.kvcache_block_size
-        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        self.is_hybrid_model = config.is_hybrid_model
+        self.enable_mtp = config.enable_mtp
+        self.num_speculative_tokens = config.num_speculative_tokens
+        self.block_manager = BlockManager(
+            config.num_kvcache_blocks,
+            config.kvcache_block_size,
+            enable_prefix_caching=bool(config.enable_prefix_caching),
+        )
+        self.state_manager = StateManager(config.max_num_state_slots) if self.is_hybrid_model else None
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
 
@@ -20,74 +30,142 @@ class Scheduler:
         return not self.waiting and not self.running
 
     def add(self, seq: Sequence):
-        self.waiting.append(seq)
+        self.add_batch([seq])
+
+    def add_batch(self, seqs: list[Sequence]):
+        # Validate the entire batch before changing the queue or taking any slots.
+        capacity = len(self.block_manager.blocks) * self.block_size
+        for seq in seqs:
+            if len(seq) >= self.max_model_len:
+                raise ValueError(f"Prompt has {len(seq)} tokens, max_model_len={self.max_model_len} "
+                                 "leaves no room for generation.")
+            seq.max_tokens = min(seq.max_tokens, self.max_model_len - len(seq))
+            # The last emitted token never needs to be fed back into the model.
+            if len(seq) + seq.max_tokens - 1 > capacity:
+                raise ValueError(f"Request exceeds KV capacity ({capacity} tokens). "
+                                 "Reduce prompt length or max_tokens.")
+        self.waiting.extend(seqs)
+
+    def cancel(self, seq_id: int) -> bool:
+        for queue in (self.waiting, self.running):
+            for seq in queue:
+                if seq.seq_id == seq_id:
+                    queue.remove(seq)
+                    self._release(seq)
+                    seq.status = SequenceStatus.FINISHED
+                    return True
+        return False
+
+    def _clear_mtp_state(self, seq: Sequence):
+        seq.mtp_cached_tokens = 0
+        seq.mtp_pending_tokens.clear()
+        seq.mtp_pending_hiddens = None
 
     def schedule(self) -> tuple[list[Sequence], bool]:
-        scheduled_seqs = [] # 空 batch，存放本轮调度的所有 sequence
+        scheduled_seqs = []  # 空 batch，存放本轮调度的所有 sequence
         num_batched_tokens = 0
 
         # prefill
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
-            if remaining == 0: # 因为 min(num_tokens, remaining)
+            if remaining == 0:
                 break
-            if not seq.block_table: # 第一次进入 prefill 的新 Sequence
-                num_cached_blocks = self.block_manager.can_allocate(seq) # 有无可复用的 prefix cache 块数量，是否可以分配 KV Cache块
-                if num_cached_blocks == -1: # 无法分配
+            if not seq.block_table:  # 第一次进入 prefill 的新 Sequence
+                if self.state_manager is not None and not self.state_manager.can_allocate():
                     break
-                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size # 计算真正需要 prefill 的 token
-            else: # 之前已经 prefill 过的 Sequence
-                num_cached_blocks = len(seq.block_table) # 已经 prefill 的 KV Cache块 的数量
-                num_tokens = seq.num_tokens - seq.num_cached_tokens # 这一轮需要 prefill 的 token 数量
+                num_cached_blocks = self.block_manager.can_allocate(seq)
+                if num_cached_blocks == -1:
+                    break
+                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
+            else:  # 之前已经 chunked prefill 过的 Sequence
+                num_cached_blocks = len(seq.block_table)
+                num_tokens = seq.num_tokens - seq.num_cached_tokens
             if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
-            seq.num_scheduled_tokens = min(num_tokens, remaining) # 这一轮计划完成的 prefill
-            num_batched_tokens += seq.num_scheduled_tokens # 统计调度的总 token 数
-            if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens: # 如果 prefill 完成了
+                if self.state_manager is not None:
+                    seq.state_slot = self.state_manager.allocate(seq.seq_id)
+            seq.num_scheduled_tokens = min(num_tokens, remaining)
+            num_batched_tokens += seq.num_scheduled_tokens
+            if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
-            scheduled_seqs.append(seq) # 不管这轮有没有 prefill 完成，都标记下
+            scheduled_seqs.append(seq)
 
-        if scheduled_seqs: # prefill 和 decode 不会出现在同一个 batch
+        if scheduled_seqs:  # prefill 和 decode 不会出现在同一个 batch
             return scheduled_seqs, True
 
-        # decode
-        while self.running and len(scheduled_seqs) < self.max_num_seqs: # 每条 Seq 一轮只生成一个新 token
+        # decode (standard or speculative MTP)
+        while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):# 如果这个 Seq 再生成一个 token，KV Cache 是否有足够空间？
-                if self.running: # 如果空间不够，然后 running 里还有其他 seq
-                    self.preempt(self.running.pop()) # 抢占队尾的空间
-                else: # 已经没有可以抢的了
-                    self.preempt(seq) #那就只能把自己也踢回去了
+            remaining = min(seq.max_tokens - seq.num_completion_tokens, self.max_model_len - len(seq))
+            # Verification produces up to K accepted tokens plus a bonus token.
+            extra_spec = min(self.num_speculative_tokens, remaining - 1) if self.enable_mtp else 0
+            while not self.block_manager.can_append_n(seq, extra_spec):
+                if self.running:
+                    self.preempt(self.running.pop())
+                else:
+                    self.preempt(seq)
                     break
             else:
-                seq.num_scheduled_tokens = 1 # decode 一次只调度 1 token
+                seq.num_scheduled_tokens = 1 + extra_spec
                 seq.is_prefill = False
-                self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq) # GPU 可以并行跑多条 seq 的 decode，但是每条 seq 一轮只生成一个 token
-        assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs)) # 因为之前被 pop 出去了，所以要放回去，保持顺序不变
+                self.block_manager.may_append_n(seq, extra_spec)
+                scheduled_seqs.append(seq)
+        if not scheduled_seqs:
+            raise RuntimeError(f"No schedulable requests (waiting={len(self.waiting)}, "
+                               f"free KV blocks={len(self.block_manager.free_block_ids)}).")
+        self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 
+    def _release(self, seq: Sequence):
+        seq.num_scheduled_tokens = 0
+        self.block_manager.deallocate(seq)
+        if self.state_manager is not None:
+            self.state_manager.free(seq.seq_id)
+            seq.state_slot = -1
+        self._clear_mtp_state(seq)
+
     def preempt(self, seq: Sequence):
+        self._release(seq)
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
-        self.block_manager.deallocate(seq) # 把这个 Seq 当前占用的 KV Cache 释放掉
-        self.waiting.appendleft(seq) # 让这个 Seq 优先被调度，避免它被饿死
+        self.waiting.appendleft(seq)
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool): # 执行完 GPU 后收尾（更新 Seq/BM 状态）
+    def _finish_seq(self, seq: Sequence):
+        seq.status = SequenceStatus.FINISHED
+        self._release(seq)
+        self.running.remove(seq)
+
+    def _emit(self, seq: Sequence, tokens: list[int]):
+        remaining = min(self.max_model_len - len(seq), seq.max_tokens - seq.num_completion_tokens)
+        for tok in tokens:
+            if remaining <= 0:
+                break
+            seq.append_token(tok)
+            remaining -= 1
+            if not seq.ignore_eos and tok in self.stop_token_ids:
+                remaining = 0
+                break
+        if remaining <= 0:
+            self._finish_seq(seq)
+
+    def postprocess(self, seqs: list[Sequence], token_ids: list[int] | list[list[int]], is_prefill: bool):
+        if not is_prefill and self.enable_mtp:
+            for seq, emitted in zip(seqs, token_ids):
+                assert isinstance(emitted, list) and len(emitted) >= 1
+                seq.num_cached_tokens += len(emitted)
+                seq.num_scheduled_tokens = 0
+                self._emit(seq, emitted)
+            return
+
         for seq, token_id in zip(seqs, token_ids):
-            self.block_manager.hash_blocks(seq) # 把新形成的完整 block计算 hash，登记进 prefix cache
+            self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
-            if is_prefill and seq.num_cached_tokens < seq.num_tokens: # 还没 prefill 完，继续等待调度
-                continue 
-            seq.append_token(token_id) # 把新生成的 token 加到 seq 里
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens: # 判断生成是否结束
-                seq.status = SequenceStatus.FINISHED
-                self.block_manager.deallocate(seq)
-                self.running.remove(seq)
+            if is_prefill and seq.num_cached_tokens < seq.num_tokens:
+                continue
+            self._emit(seq, [token_id])

@@ -16,6 +16,10 @@ class Sequence:
     counter = count() # 所有 Sequence 实例都使用同一个计数器对象
 
     def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
+        if not token_ids:
+            raise ValueError("Prompt must contain at least one token.")
+        if type(sampling_params.max_tokens) is not int or sampling_params.max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer.")
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING # 新请求首先处于 Waiting 等待调度
         self.token_ids = copy(token_ids) #修改 self.token_ids 时不会影响原来的 token_ids
@@ -26,6 +30,10 @@ class Sequence:
         self.num_scheduled_tokens = 0 # scheduler 本轮安排模型处理的 token 数
         self.is_prefill = True # 当前是不是 prompt 的 prefill 阶段
         self.block_table = [] # 这条 sequence 使用哪些物理 KV Cache block
+        self.state_slot = -1 # 混合模型线性注意力状态槽位（非混合模型或未分配时为 -1）
+        self.mtp_cached_tokens = 0 # MTP KV Cache 已确认同步的 token 数
+        self.mtp_pending_tokens = [] # 待同步进 MTP KV Cache 的 token 列表
+        self.mtp_pending_hiddens = None # 待同步进 MTP 的主干 post-norm 隐藏态
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
@@ -73,10 +81,10 @@ class Sequence:
 
     def __getstate__(self): # pickle 序列化时调用，返回一个可序列化的对象 "pickle.dumps()"
         last_state = self.last_token if not self.is_prefill else self.token_ids # pre-fill阶段返回 token_ids，decode阶段返回 last_token
-        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state) # pack 成 tuple
+        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, self.state_slot, last_state) # pack 成 tuple
 
     def __setstate__(self, state):
-        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state = state # unpack
+        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, self.state_slot, last_state = state # unpack
         if isinstance(last_state, list): # prefill 阶段
             self.token_ids = last_state
             self.last_token = self.token_ids[-1]
