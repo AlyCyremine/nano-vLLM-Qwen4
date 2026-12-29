@@ -169,7 +169,8 @@ class Qwen4PLE:
     @torch.inference_mode()
     @torch.autocast("cuda", enabled=False)
     @torch.autocast("cpu", enabled=False)
-    def forward(self, token_ids, hidden, state, *, return_intermediates=False):
+    def forward(self, token_ids, hidden, state, *, return_intermediates=False,
+                check_finite: bool = True):
         cfg = self.cfg
         rows, history = compute_ple_rows(token_ids, state.prev_tokens, cfg)
         count = len(rows) // cfg.n_heads
@@ -177,7 +178,7 @@ class Qwen4PLE:
         if not count or hidden.shape != shape or hidden.device != self.device or not hidden.is_floating_point():
             raise ValueError("Expected floating PLE hidden states [T, hc, D]")
         hidden = hidden.float()
-        if not torch.isfinite(hidden).all():
+        if check_finite and not torch.isfinite(hidden).all():
             raise ValueError("Non-finite PLE hidden states")
         if (state.conv_state.shape != (cfg.hc_dim, cfg.hist)
                 or state.conv_state.dtype != torch.float32 or state.conv_state.device != self.device):
@@ -189,11 +190,11 @@ class Qwen4PLE:
         key, value = self.proj_key(emb), self.proj_value(emb)
         if key.shape != (count, cfg.hc_dim) or value.shape != (count, cfg.hidden_size):
             raise ValueError("Invalid PLE projection output")
-        key = self._norm(key.float().reshape(shape), self.norm_key)
+        key = self._norm(key.to(hidden.dtype).reshape(shape), self.norm_key)
         query = self._norm(hidden, self.norm_query)
         score = (key * query).sum(dim=-1, keepdim=True) / sqrt(cfg.hidden_size)
         gate = torch.sigmoid(score.sign() * score.abs().clamp_min(1e-6).sqrt())
-        gated = value.float()[:, None, :] * gate
+        gated = value.to(hidden.dtype)[:, None, :] * gate
         normalized = self._norm(gated, self.norm_conv).reshape(count, cfg.hc_dim)
 
         padded = torch.cat((state.conv_state, normalized.T), dim=1)
@@ -204,12 +205,13 @@ class Qwen4PLE:
         # Sigmoid and SiLU can mask infinities. Check their inputs and the full
         # convolution buffer before committing either part of the state.
         checked = (emb, score, padded, conv, output)
-        if not torch.stack([torch.isfinite(x).all() for x in checked]).all():
+        if check_finite and not torch.stack([torch.isfinite(x).all() for x in checked]).all():
             raise ValueError("Non-finite PLE computation")
         if return_intermediates:
             output = output, dict(ple_emb=emb, ple_gate=gate, ple_gated_value=gated,
                                   ple_conv_out=conv_out)
-        state.copy_from(PLEState(history, padded[:, count:]))
+        state.conv_state.copy_(padded[:, count:])
+        state.prev_tokens = history
         return output
 
     __call__ = forward
