@@ -83,7 +83,7 @@ class CliTests(unittest.TestCase):
             self.parse("--engine-mode", "q6", "--diag-log", str(path))
             path.touch()
             invalid = [
-                ["--enable-mtp"], ["--image"], ["--video", "v.mp4"], ["--max-len", "2048"],
+                ["--enable-mtp"], ["--image"], ["--video", "v.mp4"], ["--max-len", "8193"],
                 ["--expert-policy", "gpu-cache"], ["--cache-mib", "1"],
                 ["--prefill-chunk", "0"], ["--prefill-chunk", "257"],
                 ["--diag-log", str(path)], ["--diag-log", tmp],
@@ -91,12 +91,13 @@ class CliTests(unittest.TestCase):
                 ["--binary", "../q6_bridge.dll"], ["--ids", "248053"],
             ]
             for policy in GPU_POLICIES:
+                invalid.append(["--expert-policy", policy, "--cache-mib", "1", "--max-len", "2048"])
                 for cache in ("-1", "0", "2049"):
                     invalid.append(["--expert-policy", policy, "--cache-mib", cache])
             for options in invalid:
                 with self.subTest(options=options), self.assertRaises(ValueError):
                     self.parse("--engine-mode", "q6", *options)
-        for options in (["--prefill-chunk", "129"],
+        for options in (["--max-len", "2048"], ["--prefill-chunk", "129"],
                         ["--expert-policy", "dynamic-cache", "--cache-mib", "512"],
                         ["--expert-policy", "static-gpu-layers", "--cache-mib", "512"]):
             with self.assertRaises(ValueError):
@@ -267,6 +268,7 @@ class SyntheticTests(unittest.TestCase):
     def test_rollback_after_mutation(self):
         before = self.state.clone()
         original = vars(self.state)
+        gdn, ple, qsa = self.state.gdn, self.state.ple, self.state.qsa
         for method, ids, options, fail_at in (
                 ("forward_chunk", [3, 5], {}, 21),
                 ("prefill", [3, 5], {"prefill_chunk": 1}, 61),
@@ -280,10 +282,17 @@ class SyntheticTests(unittest.TestCase):
                         getattr(self.model, method)(ids, self.state, cancel=cancel, **options)
                     self.assertEqual(len(self.bank.calls), fail_at)
                     self.assertIs(vars(self.state), original)
+                    self.assertIs(self.state.gdn, gdn)
+                    self.assertIs(self.state.ple, ple)
+                    self.assertIs(self.state.qsa, qsa)
                     check_state(self, self.state, before)
         self.bank.fail_at = None
         self.model.forward_chunk([3], self.state)
-        self.assertIsNot(vars(self.state), original)
+        self.assertIs(vars(self.state), original)
+        self.assertIsNot(self.state.gdn, gdn)
+        self.assertIsNot(self.state.ple, ple)
+        self.assertIs(self.state.qsa, qsa)
+        self.assertTrue(all(s.seq_len == 5 for s in qsa.values()))
         self.assertEqual(self.state.seq_len, 5)
 
     def test_single_terminal_check(self):

@@ -16,6 +16,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 from nanovllm.qwen4_config import Qwen4Spec
 from nanovllm.weights.tokenizer import Qwen4Tokenizer, render_chat
 
+Q7_MAX_LEN = 8192
 VOCAB_SIZE = 248320
 BRIDGE_SHA256 = {
     "q3_bridge.dll": "9e9e7183b370afdc1592932212a5cd074c40c6322d19b788a3960772a852ca68",
@@ -98,13 +99,18 @@ def validate_ids(ids, max_len):
         raise ValueError("Multimodal token IDs are unsupported")
 
 
+def max_allowed_length(args):
+    return Q7_MAX_LEN if args.engine_mode == "q6" and args.expert_policy == "static-b" else 1024
+
+
 def validate_args(args):
     if args.enable_mtp:
         raise ValueError("--enable-mtp is unsupported")
     if args.image is not None or args.video is not None:
         raise ValueError("--image and --video are unsupported")
-    if not 2 <= args.max_len <= 1024:
-        raise ValueError("--max-len must be in 2..1024")
+    max_allowed = max_allowed_length(args)
+    if not 2 <= args.max_len <= max_allowed:
+        raise ValueError(f"--max-len must be in 2..{max_allowed}")
     q6 = args.engine_mode == "q6"
     max_chunk = 256 if q6 else 128
     if not 1 <= args.prefill_chunk <= max_chunk:
@@ -170,12 +176,21 @@ def load_model(stack, store, spec, args, *, max_len=1024, threads=8):
     options = {}
     q6 = getattr(args, "engine_mode", "q5") == "q6"
     if q6:
+        stack.callback(_release_q6_workspaces)
         from nanovllm.models.qwen4_q6 import Qwen4Q6Model as Model
         from nanovllm.weights.q6_bridge import (Q6Backend as Backend, Q6Resident as Resident,
                                                 plan_q6_memory)
-        policy = dict(length=max_len, expert_policy=args.expert_policy, cache_mib=args.cache_mib)
+        max_allowed = max_allowed_length(args)
+        policy = dict(length=max_len, expert_policy=args.expert_policy, cache_mib=args.cache_mib,
+                      max_length=max_allowed, prefill_chunk=args.prefill_chunk, compact_state=True)
         # Match the benchmark's pre-arena check, then verify actual backend padding below.
-        plan_q6_memory(store, None, memory(), **policy)
+        initial = memory()
+        if max_len <= 1024:
+            # Keep the frozen Q6 benchmark's admission floor for existing slots.
+            plan_q6_memory(store, None, initial, length=max_len,
+                           expert_policy=args.expert_policy, cache_mib=args.cache_mib)
+        else:
+            plan_q6_memory(store, None, initial, **policy)
     else:
         from nanovllm.models.qwen4_moe import Qwen4TextModel as Model
         from nanovllm.weights.grouped import GroupedBackend as Backend, ResidentV3 as Resident
@@ -192,7 +207,11 @@ def load_model(stack, store, spec, args, *, max_len=1024, threads=8):
                 scratch_bytes=budget["expert_scratch"]))
         options.update(expert_policy=args.expert_policy, cache_mib=args.cache_mib,
                        gpu_expert_backend=expert_gpu, fast_qsa=not args.no_fast_qsa)
-    resident = stack.enter_context(Resident(store, gpu, mem, length=max_len))
+        options.update(compact_index_raw=True, sparse_decode=True)
+        resident = stack.enter_context(Resident(store, gpu, mem, length=max_len,
+                                                max_length=max_allowed, check_memory=False))
+    else:
+        resident = stack.enter_context(Resident(store, gpu, mem, length=max_len))
     model = stack.enter_context(Model.from_resident(
         store, resident, cpu, spec, max_seq_len=max_len, **options))
     torch.cuda.synchronize()
@@ -258,14 +277,26 @@ def runtime_metadata(args):
     runtime = {key: getattr(args, key, None) for key in
                ("engine_mode", "binary", "dll_sha256", "expert_policy", "cache_mib",
                 "threads", "prefill_chunk")}
+    # Preserve the original default 1K diagnostic schema.
+    if getattr(args, "max_len", 1024) != 1024:
+        runtime["max_len"] = args.max_len
     path = getattr(args, "dll_path", None)
     runtime.update(dll_path=str(path) if path else None, git_commit=commit, git_dirty=dirty,
                    fast_qsa=runtime["engine_mode"] == "q6" and not getattr(args, "no_fast_qsa", False))
     return runtime
 
 
+def check_capacity(model, state, length):
+    if (len(model.qsa) != 10 or model.qsa.keys() != state.qsa.keys()
+            or any(layer.cfg.max_seq_len != length or state.qsa[i].k_cache.shape[0] != length
+                   for i, layer in model.qsa.items())):
+        raise RuntimeError("QSA slot capacity mismatch")
+
+
 def serve(model, tokenizer, requests, args, load_s):
     state = model.new_state()
+    if getattr(args, "engine_mode", "q5") == "q6":
+        check_capacity(model, state, args.max_len)
     runtime = runtime_metadata(args)
     report = dict(load_s=load_s, runtime=runtime, requests=[])
     for ids in requests:
@@ -289,8 +320,11 @@ def _release_q6_workspaces():
     import torch
 
     clear = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
-    if clear is not None and torch.cuda.is_initialized():
-        clear()
+    if torch.cuda.is_initialized():
+        if clear is not None:
+            clear()
+        # Return cached blocks before the next slot's device-wide admission check.
+        torch.cuda.empty_cache()
 
 
 def main(argv=None):
@@ -311,8 +345,6 @@ def main(argv=None):
 
     from nanovllm.weights.manifest import WeightStore
     with ExitStack() as stack:
-        if args.engine_mode == "q6":
-            stack.callback(_release_q6_workspaces)
         started = perf_counter()
         store = stack.enter_context(WeightStore(args.model, rehash=args.rehash))
         model, _, _ = load_model(stack, store, spec, args, max_len=args.max_len, threads=args.threads)

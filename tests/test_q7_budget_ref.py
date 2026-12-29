@@ -116,6 +116,7 @@ class NativeTests(unittest.TestCase):
         def record(store, gpu, mem, **kwargs):
             report = plan_q6_memory(store, gpu, mem, **kwargs)
             if gpu is not None:
+                self.assertIs(kwargs["compact_state"], True)
                 reports.append(report["breakdown"])
             return report
 
@@ -129,8 +130,10 @@ class NativeTests(unittest.TestCase):
                 model, _, _ = cli.load_model(stack, store, spec, args)
             budget, = reports
             state = model.new_state()
-            work = state.clone()
-            layers = [layer for s in (state, work) for layer in s.qsa.values()]
+            with model._transaction(state) as work:
+                self.assertIs(work.qsa, state.qsa)
+                layers = [layer for s in (state, work) for layer in s.qsa.values()]
+                self.assertTrue(all(layer.cfg.compact_index_raw for layer in layers))
             actual = dict(
                 kv=storage_bytes(t for x in layers for t in (x.k_cache, x.v_cache)),
                 pooled_index=storage_bytes(x.indexer_k_pooled for x in layers),

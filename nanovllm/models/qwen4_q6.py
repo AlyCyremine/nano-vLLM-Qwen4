@@ -1,5 +1,5 @@
 """Single-sequence Qwen4 inference with fused Q6 GDN and MoE layers."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from time import perf_counter
 
 import torch
@@ -8,7 +8,7 @@ from torch import nn
 from nanovllm.engine.memory_plan import MIB
 from nanovllm.layers.hyper_connection import hc_init
 from nanovllm.layers.ple import PLEState, Qwen4PLE
-from nanovllm.layers.qsa import QSAState, Qwen4QSA
+from nanovllm.layers.qsa import QSAConfig, QSAState, Qwen4QSA
 from nanovllm.layers.qwen4_gdn import GDNState
 from nanovllm.models.qwen4_moe import Qwen4FullState, _forced_step, _token_ids
 from nanovllm.models.qwen4_unit import _check_cancel
@@ -91,6 +91,7 @@ class Qwen4Q6Model(nn.Module):
         self.ple = ple
         self.qsa = qsa
         self.fast_qsa = fast_qsa
+        self.sparse_decode = True
         self._expert_policy = expert_policy
         self.experts = {}
         self._handles = ExitStack()
@@ -117,7 +118,8 @@ class Qwen4Q6Model(nn.Module):
     @classmethod
     def from_resident(cls, store, resident, cpu_backend, spec, *, max_seq_len=1024,
                       kv_dtype=torch.float16, expert_policy="static-b", cache_mib=0,
-                      gpu_expert_backend=None, fast_qsa=True):
+                      gpu_expert_backend=None, fast_qsa=True,
+                      compact_index_raw: bool = True, sparse_decode: bool = True):
         if not isinstance(resident, Q6Resident) or resident.bank.store is not store:
             raise ValueError("Expected a Q6Resident for this store")
         if spec != _TOPOLOGY or spec.ple_indices != (1,):
@@ -126,6 +128,8 @@ class Qwen4Q6Model(nn.Module):
             raise ValueError("Expected a CPU Q6Backend")
         if type(fast_qsa) is not bool:
             raise ValueError("Expected a boolean fast_qsa")
+        if type(sparse_decode) is not bool or type(compact_index_raw) is not bool:
+            raise ValueError("Expected boolean QSA options")
         if (expert_policy in ("static-gpu-layers", "dynamic-cache")
                 and (not isinstance(gpu_expert_backend, Q6Backend) or not gpu_expert_backend.gpu
                      or gpu_expert_backend is resident.backend
@@ -144,9 +148,14 @@ class Qwen4Q6Model(nn.Module):
             return torch.cat([lookup(rows[:row_limit]), lookup(rows[row_limit:])])
 
         ple.lookup_fn = lookup_ple
+        cfg = QSAConfig(max_seq_len=max_seq_len, kv_dtype=kv_dtype,
+                        compact_index_raw=compact_index_raw)
+        rope_cache = Qwen4QSA.build_rope_cache(cfg, resident.bank.backend.device)
         qsa = {i: Qwen4QSA.from_resident(resident, layer=i, max_seq_len=max_seq_len,
-                                        kv_dtype=kv_dtype) for i in _QSA}
+                                        kv_dtype=kv_dtype, compact_index_raw=compact_index_raw,
+                                        rope_cache=rope_cache) for i in _QSA}
         model = cls(store, resident.bank, ple, qsa, expert_policy, fast_qsa)
+        model.sparse_decode = sparse_decode
         with ExitStack() as handles:
             for i in range(40):
                 backend = gpu_expert_backend if i in budgets else cpu_backend
@@ -207,6 +216,34 @@ class Qwen4Q6Model(nn.Module):
                     or state.seq_len + count > qsa.cfg.max_seq_len):
                 raise ValueError("Inconsistent or excessive sequence length")
 
+    @contextmanager
+    def _transaction(self, state):
+        start = state.seq_len
+        work = Qwen4FullState({i: s.clone() for i, s in state.gdn.items()},
+                              {i: s.clone() for i, s in state.ple.items()}, state.qsa, start)
+        snaps = {i: s.snapshot_commit() for i, s in state.qsa.items()}
+        # Compact scratch rows outside the partial group can also contain old data.
+        spare = {i: s.indexer_k_raw[start % s.cfg.compress_ratio:].clone()
+                 for i, s in state.qsa.items() if s.cfg.compact_index_raw}
+        work._dirty_end = start
+        try:
+            yield work
+        except BaseException:
+            touched = max((s.seq_len for s in state.qsa.values()), default=start)
+            for i, s in state.qsa.items():
+                end = min(max(touched, work._dirty_end), s.cfg.max_seq_len)
+                ratio = s.cfg.compress_ratio
+                s.restore_commit(snaps[i])
+                s.k_cache[start:end].zero_()
+                s.v_cache[start:end].zero_()
+                s.indexer_k_pooled[start // ratio:end // ratio].zero_()
+                if s.cfg.compact_index_raw:
+                    s.indexer_k_raw[start % ratio:].copy_(spare[i])
+                else:
+                    s.indexer_k_raw[start:end].zero_()
+            raise
+        state.gdn, state.ple, state.seq_len = work.gdn, work.ple, work.seq_len
+
     def _counters(self):
         return self._store.ple_reads, self._store.read_bytes
 
@@ -235,6 +272,8 @@ class Qwen4Q6Model(nn.Module):
         for offset in range(0, len(ids), prefill_chunk):
             _check_cancel(cancel)
             chunk = ids[offset:offset + prefill_chunk]
+            # A QSA kernel can write KV before advancing its commit cursor.
+            work._dirty_end = work.seq_len + len(chunk)
             hidden = measure("embed_ms", self._embed, chunk)
             for i, experts in self.experts.items():
                 _check_cancel(cancel)
@@ -249,7 +288,7 @@ class Qwen4Q6Model(nn.Module):
                 else:
                     x, inject = measure("qsa_hc_ms", bank.hc_mix, i, hidden, "attn")
                     y = measure("qsa_attn_ms", self.qsa[i].forward, x, work.qsa[i],
-                                fast_path=self.fast_qsa)
+                                fast_path=self.fast_qsa, sparse_decode=self.sparse_decode)
                     hidden, stats = measure("qsa_post_moe_ms", bank.qsa_post_moe_layer, i,
                                             experts, hidden, y, inject, cancel=None)
                 _check_cancel(cancel)
@@ -292,11 +331,10 @@ class Qwen4Q6Model(nn.Module):
         _check_chunk(len(ids))
         self._validate_state(state, len(ids))
         _check_cancel(cancel)
-        work = state.clone()
-        result = self._run(ids, work, prefill_chunk=len(ids), compute_logits=compute_logits,
-                           all_logits=all_logits, cancel=cancel, record_nodes=record_nodes,
-                           profile=profile)
-        state._publish(work)
+        with self._transaction(state) as work:
+            result = self._run(ids, work, prefill_chunk=len(ids), compute_logits=compute_logits,
+                               all_logits=all_logits, cancel=cancel, record_nodes=record_nodes,
+                               profile=profile)
         return result
 
     @torch.no_grad()
@@ -306,14 +344,13 @@ class Qwen4Q6Model(nn.Module):
         ids = _token_ids(token_ids)
         self._validate_state(state, len(ids))
         _check_cancel(cancel)
-        work = state.clone()
-        result = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel,
-                           record_nodes=record_nodes, profile=profile)
-        state._publish(work)
+        with self._transaction(state) as work:
+            result = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel,
+                               record_nodes=record_nodes, profile=profile)
         return result
 
     @torch.no_grad()
-    def generate(self, prompt_ids, state, *, max_new_tokens=64, max_context=1024,
+    def generate(self, prompt_ids, state, *, max_new_tokens=64, max_context=None,
                  prefill_chunk=128, stop_token_ids=(248046, 248044), ignore_eos=False,
                  cancel=None, on_token=None, profile=False, forced_tokens=None):
         """Generate from the current prefix. The final emitted token is pending as the next input."""
@@ -321,10 +358,13 @@ class Qwen4Q6Model(nn.Module):
         ids = _token_ids(prompt_ids)
         if type(max_new_tokens) is not int or max_new_tokens < 0:
             raise ValueError("Expected nonnegative max_new_tokens")
+        self._validate_state(state, len(ids))
+        slot = min(s.cfg.max_seq_len for s in state.qsa.values())
+        if max_context is None:
+            max_context = slot
         if type(max_context) is not int or len(ids) >= max_context:
             raise ValueError("Prompt must be shorter than max_context")
-        self._validate_state(state, len(ids))
-        capacity = min(max_context, *(s.cfg.max_seq_len for s in state.qsa.values()))
+        capacity = min(max_context, slot)
         remaining = capacity - state.seq_len - len(ids)
         if remaining <= 0:
             raise ValueError("No context space after prompt")
@@ -348,44 +388,43 @@ class Qwen4Q6Model(nn.Module):
         _check_cancel(cancel)
         reads, size = self._counters()
         started = perf_counter()
-        work = state.clone()
-        step_start = started
-        for step in range(limit):
-            output = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel, profile=profile)
-            if profile:
-                logits, timings = output
-                result["profile"].append(timings)
-            else:
-                logits = output
-            scores = logits[0]
-            if step == 0:
-                result["prefill_ms"] = (perf_counter() - started) * 1000
-            if forced is None:
-                token = scores.argmax().item()
-            else:
-                token = forced[step]
-                result["forced_trace"].append(_forced_step(scores, token))
-            elapsed = (perf_counter() - step_start) * 1000
-            if step == 0:
-                result["first_token_ms"] = elapsed
-            else:
-                result["decode_step_ms"].append(elapsed)
-            _check_cancel(cancel)
-            result["tokens"].append(token)
-            if on_token is not None:
-                on_token(token)
-            if not ignore_eos and token in stops:
-                result["stop_reason"] = "eos"
-                result["early_eos"] = step + 1 < limit
-                break
-            ids = torch.tensor([token], dtype=torch.int64)
-            step_start = perf_counter()
+        with self._transaction(state) as work:
+            step_start = started
+            for step in range(limit):
+                output = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel, profile=profile)
+                if profile:
+                    logits, timings = output
+                    result["profile"].append(timings)
+                else:
+                    logits = output
+                scores = logits[0]
+                if step == 0:
+                    result["prefill_ms"] = (perf_counter() - started) * 1000
+                if forced is None:
+                    token = scores.argmax().item()
+                else:
+                    token = forced[step]
+                    result["forced_trace"].append(_forced_step(scores, token))
+                elapsed = (perf_counter() - step_start) * 1000
+                if step == 0:
+                    result["first_token_ms"] = elapsed
+                else:
+                    result["decode_step_ms"].append(elapsed)
+                _check_cancel(cancel)
+                result["tokens"].append(token)
+                if on_token is not None:
+                    on_token(token)
+                if not ignore_eos and token in stops:
+                    result["stop_reason"] = "eos"
+                    result["early_eos"] = step + 1 < limit
+                    break
+                ids = torch.tensor([token], dtype=torch.int64)
+                step_start = perf_counter()
 
-        steps = result["decode_step_ms"]
-        if steps:
-            result["decode_tok_s"] = 1000 * len(steps) / sum(steps)
-        end_reads, end_size = self._counters()
-        result.update(ple_reads=end_reads - reads, read_bytes=end_size - size)
-        _check_cancel(cancel)
-        state._publish(work)
+            steps = result["decode_step_ms"]
+            if steps:
+                result["decode_tok_s"] = 1000 * len(steps) / sum(steps)
+            end_reads, end_size = self._counters()
+            result.update(ple_reads=end_reads - reads, read_bytes=end_size - size)
+            _check_cancel(cancel)
         return result
