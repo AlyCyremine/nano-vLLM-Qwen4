@@ -1,4 +1,4 @@
-"""Single-sequence Qwen4 indexed attention with an explicit causal mask."""
+"""Single-sequence Qwen4 indexed attention with optional dense causal SDPA."""
 
 from dataclasses import dataclass, field
 from functools import partial
@@ -50,7 +50,7 @@ class QSAConfig:
 
 @dataclass
 class QSAState:
-    """Only the first seq_len tokens and seq_len // compress_ratio pools are live."""
+    """Only the prefix through seq_len is live. Short paths may skip indexing."""
 
     cfg: QSAConfig
     k_cache: torch.Tensor
@@ -58,6 +58,7 @@ class QSAState:
     indexer_k_raw: torch.Tensor
     indexer_k_pooled: torch.Tensor
     seq_len: int = 0
+    _index_valid: bool = True
 
     @classmethod
     def zeros(cls, cfg: QSAConfig, device):
@@ -70,10 +71,12 @@ class QSAState:
 
     def reset(self):
         self.seq_len = 0
+        self._index_valid = True
 
     def clone(self):
         return QSAState(self.cfg, self.k_cache.clone(), self.v_cache.clone(),
-                        self.indexer_k_raw.clone(), self.indexer_k_pooled.clone(), self.seq_len)
+                        self.indexer_k_raw.clone(), self.indexer_k_pooled.clone(), self.seq_len,
+                        self._index_valid)
 
     def copy_from(self, other: "QSAState"):
         if self.cfg != other.cfg:
@@ -86,14 +89,14 @@ class QSAState:
         self.indexer_k_raw[:n].copy_(other.indexer_k_raw[:n])
         pools = n // self.cfg.compress_ratio
         self.indexer_k_pooled[:pools].copy_(other.indexer_k_pooled[:pools])
+        self._index_valid = other._index_valid
         self.seq_len = n
 
 
-def _packed_linear(linear, x):
-    # Both ResidentV3 backends accept at most 128 rows per invocation.
-    if len(x) <= 128:
+def _packed_linear(linear, x, *, max_batch=128):
+    if len(x) <= max_batch:
         return linear(x)
-    return torch.cat([linear(chunk) for chunk in x.split(128)])
+    return torch.cat([linear(chunk) for chunk in x.split(max_batch)])
 
 
 @dataclass
@@ -110,6 +113,8 @@ class Qwen4QSA:
     index_q_norm: torch.Tensor
     index_k_norm: torch.Tensor
     _inv_freq: torch.Tensor = field(init=False, repr=False)
+    _cos_cache: torch.Tensor = field(init=False, repr=False)
+    _sin_cache: torch.Tensor = field(init=False, repr=False)
 
     def __post_init__(self):
         for weight, width in ((self.attn_q_norm, self.cfg.head_dim),
@@ -121,6 +126,10 @@ class Qwen4QSA:
         dim = self.cfg.rotary_dim
         lanes = torch.arange(0, dim, 2, dtype=torch.float32, device=self.attn_q_norm.device)
         self._inv_freq = self.cfg.rope_theta ** (-lanes / dim)
+        positions = torch.arange(self.cfg.max_seq_len, dtype=torch.float32, device=lanes.device)
+        angles = positions[:, None, None] * self._inv_freq
+        self._cos_cache = angles.cos()
+        self._sin_cache = angles.sin()
 
     @classmethod
     def from_resident(cls, resident, layer=3, *, max_seq_len=1024, kv_dtype=torch.float16):
@@ -161,7 +170,10 @@ class Qwen4QSA:
             backend = getattr(owner, "backend", owner)
             if torch.device(getattr(backend, "device", device)) != device:
                 raise ValueError(f"{name} must be on {device}")
-            return partial(_packed_linear, linear)
+            max_batch = getattr(bank, "max_batch", 128)
+            if type(max_batch) is not int or max_batch <= 0:
+                raise ValueError("Expected a positive integer bank.max_batch")
+            return partial(_packed_linear, linear, max_batch=max_batch)
 
         hidden = cfg.hidden_size
         query_width = cfg.num_heads * cfg.head_dim
@@ -187,21 +199,23 @@ class Qwen4QSA:
 
     def _norm_rope(self, x, weight, positions):
         x = F.rms_norm(x.float(), (x.size(-1),), weight.float(), self.cfg.eps)
-        angles = positions[:, None, None] * self._inv_freq
         dim = self.cfg.rotary_dim
-        rotated = apply_rotary_emb(x[..., :dim], angles.cos(), angles.sin())
+        rotated = apply_rotary_emb(x[..., :dim], self._cos_cache[positions], self._sin_cache[positions])
         return torch.cat((rotated, x[..., dim:]), dim=-1)
 
     def _pool(self, state, raw, end):
         ratio = self.cfg.compress_ratio
-        first = state.seq_len // ratio
+        start = state.seq_len
+        first = start // ratio
         count = end // ratio
+        if first == count:
+            return state.indexer_k_pooled[first:first]
         # Carry the incomplete group from the preceding call into the first new pool.
-        members = torch.cat((state.indexer_k_raw[first * ratio:state.seq_len], raw))
+        members = torch.cat((state.indexer_k_raw[first * ratio:start], raw))
         groups = members[:(count - first) * ratio].reshape(count - first, ratio, raw.size(-1))
         starts = torch.arange(first, count, device=raw.device) * ratio
         new = self._norm_rope(groups.mean(dim=1, keepdim=True), self.index_k_norm, starts)
-        return torch.cat((state.indexer_k_pooled[:first], new.squeeze(1)))
+        return new.squeeze(1)
 
     def _select(self, query, pooled, positions, end):
         ratio = self.cfg.compress_ratio
@@ -222,7 +236,8 @@ class Qwen4QSA:
         return scores, top, mask.masked_fill_(selected, 0.0)
 
     @torch.no_grad()
-    def forward(self, x, state: QSAState, *, positions=None, return_intermediates=False):
+    def forward(self, x, state: QSAState, *, positions=None, return_intermediates=False,
+                fast_path: bool = False):
         """Append a contiguous chunk and optionally return (output, trace)."""
         cfg = self.cfg
         if state.cfg != cfg or x.device != state.k_cache.device or x.device != self._inv_freq.device:
@@ -235,7 +250,12 @@ class Qwen4QSA:
         end = start + len(x)
         if end > cfg.max_seq_len:
             raise ValueError(f"Sequence length {end} exceeds max_seq_len={cfg.max_seq_len}")
-        pos = torch.arange(start, end, device=x.device)
+        use_fast = fast_path and not return_intermediates and end <= cfg.indexer_top_k
+        if not use_fast and start > 0 and not state._index_valid:
+            raise ValueError("Cannot switch from fast_path to indexed QSA without resetting state")
+        pos = slice(start, end)
+        if not use_fast or positions is not None:
+            pos = torch.arange(start, end, device=x.device)
         if positions is not None:
             supplied = torch.as_tensor(positions, device=x.device)
             if supplied.dtype not in (torch.int32, torch.int64) or not torch.equal(supplied, pos):
@@ -243,12 +263,18 @@ class Qwen4QSA:
 
         with torch.autocast(device_type=x.device.type, enabled=False):
             x = x.detach().float().contiguous()
-            raw = self._project(self.proj_index_k, x, cfg.indexer_head_dim).float()
-            pooled = self._pool(state, raw, end)
-            index_q = self._project(self.proj_index_q, x, cfg.indexer_n_head * cfg.indexer_head_dim)
-            index_q = index_q.reshape(len(x), cfg.indexer_n_head, cfg.indexer_head_dim)
-            index_q = self._norm_rope(index_q, self.index_q_norm, pos)
-            scores, top, mask = self._select(index_q, pooled, pos, end)
+            # A later sparse step needs the complete index history.
+            update_index = not use_fast or cfg.max_seq_len > cfg.indexer_top_k
+            if update_index:
+                raw = self._project(self.proj_index_k, x, cfg.indexer_head_dim).float()
+                first = start // cfg.compress_ratio
+                new_pools = self._pool(state, raw, end)
+            if not use_fast:
+                pooled = torch.cat((state.indexer_k_pooled[:first], new_pools))
+                index_q = self._project(self.proj_index_q, x, cfg.indexer_n_head * cfg.indexer_head_dim)
+                index_q = index_q.reshape(len(x), cfg.indexer_n_head, cfg.indexer_head_dim)
+                index_q = self._norm_rope(index_q, self.index_q_norm, pos)
+                scores, top, mask = self._select(index_q, pooled, pos, end)
 
             full = self._project(self.proj_q, x, cfg.num_heads * 2 * cfg.head_dim)
             q, gate = full.reshape(len(x), cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
@@ -258,23 +284,40 @@ class Qwen4QSA:
             k = self._project(self.proj_k, x, kv_width).reshape(shape)
             k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
             v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
-            keys = torch.cat((state.k_cache[:start], k)).float().transpose(0, 1)
-            values = torch.cat((state.v_cache[:start], v)).float().transpose(0, 1)
-            # Broadcast each KV head across its contiguous group of query heads.
-            grouped = q.transpose(0, 1).reshape(cfg.num_kv_heads, -1, len(x), cfg.head_dim)
-            logits = grouped @ keys[:, None].transpose(-2, -1)
-            logits.mul_(1 / math.sqrt(cfg.head_dim)).add_(mask)
-            attended = logits.softmax(dim=-1) @ values[:, None]
-            attended = attended.reshape(cfg.num_heads, len(x), cfg.head_dim).transpose(0, 1)
+            if use_fast:
+                # Only the inactive suffix is writable until the output projection succeeds.
+                state.k_cache[start:end].copy_(k)
+                state.v_cache[start:end].copy_(v)
+                keys = state.k_cache[:end].float().transpose(0, 1)
+                values = state.v_cache[:end].float().transpose(0, 1)
+                causal = start == 0 and len(x) > 1
+                mask = None
+                if start and len(x) > 1:
+                    rows = torch.arange(start, end, device=x.device)
+                    mask = torch.arange(end, device=x.device) <= rows[:, None]
+                attended = F.scaled_dot_product_attention(
+                    q.transpose(0, 1), keys, values, attn_mask=mask,
+                    is_causal=causal, enable_gqa=True,
+                ).transpose(0, 1)
+            else:
+                keys = torch.cat((state.k_cache[:start], k)).float().transpose(0, 1)
+                values = torch.cat((state.v_cache[:start], v)).float().transpose(0, 1)
+                # Broadcast each KV head across its contiguous group of query heads.
+                grouped = q.transpose(0, 1).reshape(cfg.num_kv_heads, -1, len(x), cfg.head_dim)
+                logits = grouped @ keys[:, None].transpose(-2, -1)
+                logits.mul_(1 / math.sqrt(cfg.head_dim)).add_(mask)
+                attended = logits.softmax(dim=-1) @ values[:, None]
+                attended = attended.reshape(cfg.num_heads, len(x), cfg.head_dim).transpose(0, 1)
             gated = (attended * gate.float().sigmoid()).flatten(1).contiguous()
             out = self._project(self.proj_o, gated, cfg.hidden_size)
 
-        # Stage all projections and attention before writing any state.
-        state.k_cache[start:end].copy_(k)
-        state.v_cache[start:end].copy_(v)
-        state.indexer_k_raw[start:end].copy_(raw)
-        first = start // cfg.compress_ratio
-        state.indexer_k_pooled[first:len(pooled)].copy_(pooled[first:])
+        if not use_fast:
+            state.k_cache[start:end].copy_(k)
+            state.v_cache[start:end].copy_(v)
+        if update_index:
+            state.indexer_k_raw[start:end].copy_(raw)
+            state.indexer_k_pooled[first:first + len(new_pools)].copy_(new_pools)
+        state._index_valid = update_index
         state.seq_len = end
         if return_intermediates:
             return out, dict(indexer_k_raw=raw, indexer_q=index_q, indexer_k=pooled,
