@@ -3,6 +3,7 @@ import ctypes as C
 from collections.abc import Mapping
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
+from math import prod
 
 import numpy as np
 import torch
@@ -115,6 +116,22 @@ def _overlap(a, b):
     return a.data_ptr() < b.data_ptr() + b.nbytes and b.data_ptr() < a.data_ptr() + a.nbytes
 
 
+def _bank_names():
+    names = {_name("", key) for key in _HEAD}
+    for layer in range(40):
+        prefix = f"blk.{layer}."
+        keys = _HC + _POST if layer % 4 == 3 else _HC + _GDN + _POST
+        names.update(_name(prefix, key) for key in keys)
+    return names
+
+
+_BANK_NAMES = _bank_names()
+
+
+def _in_bank(t):
+    return t.type not in (0, 30) or t.name in _BANK_NAMES
+
+
 class Q6PackedBank(Handle):
     max_batch = 256
 
@@ -124,13 +141,8 @@ class Q6PackedBank(Handle):
         self.backend, self.store, self.ptr = gpu, store, P()
         self.allocated = S()
         self.gdn_ids, self.qsa_post_ids, self.hc_ids = {}, {}, {}
-        names = {_name("", key) for key in _HEAD}
-        for layer in range(40):
-            prefix = f"blk.{layer}."
-            keys = _HC + _POST if layer % 4 == 3 else _HC + _GDN + _POST
-            names.update(_name(prefix, key) for key in keys)
         self.ts = {t.name: t for t in store.tensors.values()
-                   if placement(t.name) == "cuda" and (t.type not in (0, 30) or t.name in names)}
+                   if placement(t.name) == "cuda" and _in_bank(t)}
         self.idx = {name: i for i, name in enumerate(self.ts)}
         self.head_ids = tuple(self.idx[_name("", key)] for key in _HEAD)
         for layer in range(40):
@@ -361,9 +373,26 @@ class _Dense(Mapping):
         self.tensors.clear()
 
 
-def plan_q6_memory(store, gpu, mem, *, length=1024, expert_policy="static-b", cache_mib=0):
-    """Check the full requested cache before creating the separate expert arena."""
-    plan = MemoryPlan.for_store(store, length, gpu)
+def _bank_bytes(t, gpu):
+    if t.type == 30:
+        # Q6Spec uploads F32 storage directly. There is no second dense copy.
+        return prod(t.dims) * 4
+    if gpu is not None:
+        return gpu.allocation(t)
+    # The pinned b13735 CUDA bank pads the 256-wide Q8_0 projections
+    # to a 512-element last row, then aligns the allocation to 128 bytes.
+    if t.type == 8 and t.dims[0] == 256:
+        return (t.size + 8 * 34 + 127) // 128 * 128
+    return t.size
+
+
+def plan_q6_memory(store, gpu, mem, *, length=1024, expert_policy="static-b", cache_mib=0,
+                   max_length=1024, prefill_chunk=128, compact_state=False):
+    """Budget Q6 state clones and per-layer RoPE unless compact Q7 is requested."""
+    if type(prefill_chunk) is not int or not 1 <= prefill_chunk <= 256:
+        raise ValueError("Expected prefill_chunk in 1..256")
+    if type(compact_state) is not bool:
+        raise ValueError("Expected boolean compact_state")
     use_gpu = expert_policy in ("static-gpu-layers", "dynamic-cache")
     if (type(cache_mib) is not int
             or (use_gpu and not 1 <= cache_mib <= 2048)
@@ -371,21 +400,59 @@ def plan_q6_memory(store, gpu, mem, *, length=1024, expert_policy="static-b", ca
         raise ValueError("Invalid Q6 expert policy/cache combination")
     expert_budget = cache_mib * MIB
     expert_scratch = 16 * MIB if use_gpu else 0
-    total_vram_need = sum(plan.items().values()) + expert_budget + expert_scratch
-    remaining = plan.require(mem["free"], mem["host"], mem["commit"])
-    if remaining < expert_budget + expert_scratch:
-        raise MemoryError(f"CUDA expert budget: need {total_vram_need}, available {mem['free']}")
-    return dict(plan=plan, expert_budget=expert_budget, expert_scratch=expert_scratch,
-                total_vram_need=total_vram_need, remaining=mem["free"] - total_vram_need)
+    MemoryPlan.validate_length(length, max_length)
+    # Q6 CLI and benchmark use a frozen offline admission threshold before
+    # opening the backend. The live check and extended contexts use R8.
+    legacy = gpu is None and max_length == 1024 and not compact_state and prefill_chunk == 128
+    if legacy:
+        plan = MemoryPlan.for_store(store, length)
+        breakdown = plan.items()
+    else:
+        bank = dense = 0
+        for t in store.tensors.values():
+            if placement(t.name) != "cuda":
+                continue
+            if _in_bank(t):
+                bank += _bank_bytes(t, gpu)
+            else:
+                dense += t.size * (2 if t.type == 30 else 1)
+        plan = MemoryPlan(bank + dense, length)
+        copies = 1 if compact_state else 2
+        pools = plan.pools()
+        attn = (2 * length * 512 * 4 + 2 * 16 * prefill_chunk * length * 4
+                if length > 2048 else 0)
+        breakdown = dict(
+            bank_weights=bank, dense_weights=dense,
+            gdn=2 * pools["gdn"], gdn_conv=2 * pools["gdn_conv"],
+            ple_conv=2 * pools["ple_conv"], kv=copies * 10 * length * 2 * 512 * 2,
+            pooled_index=copies * 10 * (length // 4) * 128 * 4,
+            raw_index=copies * 10 * (3 if compact_state else length) * 128 * 4,
+            rope=(1 if compact_state else 10) * length * 64 * 4,
+            workspace=max(192 * MIB, attn),
+            backend_allowance=640 * MIB, reserve=plan.reserve)
+    breakdown.update(expert_budget=expert_budget, expert_scratch=expert_scratch)
+    total_vram_need = sum(breakdown.values())
+    for name, key, need in (("RAM", "host", 6 * 1024 * MIB),
+                            ("commit", "commit", 5 * 1024 * MIB),
+                            ("CUDA", "free", total_vram_need)):
+        if mem[key] < need:
+            raise MemoryError(f"{name}: need {need}, available {mem[key]}")
+    result = dict(plan=plan, expert_budget=expert_budget, expert_scratch=expert_scratch,
+                  total_vram_need=total_vram_need, remaining=mem["free"] - total_vram_need)
+    # Size-only offline manifests have no dtype information for an R8 report.
+    if not legacy or all(hasattr(t, "type") for t in store.tensors.values()):
+        result["breakdown"] = breakdown
+    return result
 
 
 class Q6Resident(Handle):
-    def __init__(self, store, gpu, mem, length=1024):
-        from nanovllm.layers.rotary_embedding import RotaryEmbedding
-
+    def __init__(self, store, gpu, mem, length=1024, *, max_length=1024, check_memory=True):
+        if type(check_memory) is not bool:
+            raise ValueError("Expected boolean check_memory")
         self.backend = gpu
-        self.plan = MemoryPlan.for_store(store, length, gpu)
-        self.plan.require(mem["free"], mem["host"], mem["commit"])
+        self.plan = MemoryPlan.for_store(store, length, gpu, max_length=max_length)
+        if check_memory:
+            self.plan.require(mem["free"], mem["host"], mem["commit"])
         self.separate, self.pools = {}, {}
         # The model owns the actual state tensors via new_state().
         self.pool_budgets = self.plan.pools()
@@ -395,7 +462,6 @@ class Q6Resident(Handle):
             self.bank = cleanup.enter_context(Q6PackedBank(store, gpu))
             self.dense = _Dense(store, self.bank)
             cleanup.callback(self.dense.clear)
-            self.rope = RotaryEmbedding(256, 64, length, 10000000).to(gpu.device)
             self.ptr = self.bank.ptr
             gpu.children.add(self)
             cleanup.pop_all()
