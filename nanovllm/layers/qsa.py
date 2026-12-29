@@ -1,6 +1,6 @@
 """Single-sequence Qwen4 indexed attention with optional dense causal SDPA."""
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from functools import partial
 import math
 from typing import Callable
@@ -26,6 +26,7 @@ class QSAConfig:
     eps: float = 1e-6
     max_seq_len: int = 1024
     kv_dtype: torch.dtype = torch.float16
+    compact_index_raw: bool = False
 
     def __post_init__(self):
         for name in ("hidden_size", "num_heads", "num_kv_heads", "head_dim",
@@ -46,6 +47,8 @@ class QSAConfig:
                 raise ValueError(f"{name} must be positive and finite")
         if self.kv_dtype not in (torch.float16, torch.float32):
             raise ValueError("kv_dtype must be float16 or float32")
+        if type(self.compact_index_raw) is not bool:
+            raise ValueError("compact_index_raw must be a bool")
 
 
 @dataclass
@@ -64,7 +67,8 @@ class QSAState:
     def zeros(cls, cfg: QSAConfig, device):
         kv = torch.zeros(cfg.max_seq_len, cfg.num_kv_heads, cfg.head_dim,
                          dtype=cfg.kv_dtype, device=device)
-        raw = torch.zeros(cfg.max_seq_len, cfg.indexer_head_dim,
+        rows = cfg.compress_ratio - 1 if cfg.compact_index_raw else cfg.max_seq_len
+        raw = torch.zeros(rows, cfg.indexer_head_dim,
                           dtype=torch.float32, device=device)
         pooled = raw.new_zeros(cfg.max_seq_len // cfg.compress_ratio, cfg.indexer_head_dim)
         return cls(cfg, kv, torch.zeros_like(kv), raw, pooled)
@@ -72,6 +76,26 @@ class QSAState:
     def reset(self):
         self.seq_len = 0
         self._index_valid = True
+
+    def _raw_tail(self, n):
+        size = n % self.cfg.compress_ratio
+        return self.indexer_k_raw[:size] if self.cfg.compact_index_raw else self.indexer_k_raw[n-size:n]
+
+    def snapshot_commit(self):
+        """Save only the incomplete group for an append-only transaction."""
+        return self.seq_len, self._index_valid, self._raw_tail(self.seq_len).clone()
+
+    def restore_commit(self, snap):
+        """Discard appended rows logically. Committed KV and pools never move."""
+        n, valid, tail = snap
+        if type(n) is not int or not 0 <= n <= self.seq_len or type(valid) is not bool:
+            raise ValueError("Invalid QSA commit snapshot")
+        target = self._raw_tail(n)
+        if (not isinstance(tail, torch.Tensor) or tail.shape != target.shape
+                or tail.dtype != target.dtype or tail.device != target.device):
+            raise ValueError("Invalid QSA snapshot tail")
+        target.copy_(tail)
+        self.seq_len, self._index_valid = n, valid
 
     def clone(self):
         return QSAState(self.cfg, self.k_cache.clone(), self.v_cache.clone(),
@@ -86,7 +110,8 @@ class QSAState:
             raise ValueError("Invalid source sequence length")
         self.k_cache[:n].copy_(other.k_cache[:n])
         self.v_cache[:n].copy_(other.v_cache[:n])
-        self.indexer_k_raw[:n].copy_(other.indexer_k_raw[:n])
+        rows = n % self.cfg.compress_ratio if self.cfg.compact_index_raw else n
+        self.indexer_k_raw[:rows].copy_(other.indexer_k_raw[:rows])
         pools = n // self.cfg.compress_ratio
         self.indexer_k_pooled[:pools].copy_(other.indexer_k_pooled[:pools])
         self._index_valid = other._index_valid
@@ -112,30 +137,48 @@ class Qwen4QSA:
     attn_k_norm: torch.Tensor
     index_q_norm: torch.Tensor
     index_k_norm: torch.Tensor
+    rope_cache: InitVar[tuple[torch.Tensor, torch.Tensor] | None] = None
     _inv_freq: torch.Tensor = field(init=False, repr=False)
     _cos_cache: torch.Tensor = field(init=False, repr=False)
     _sin_cache: torch.Tensor = field(init=False, repr=False)
 
-    def __post_init__(self):
+    @staticmethod
+    def _frequencies(cfg, device):
+        lanes = torch.arange(0, cfg.rotary_dim, 2, dtype=torch.float32, device=device)
+        return cfg.rope_theta ** (-lanes / cfg.rotary_dim)
+
+    @staticmethod
+    def build_rope_cache(cfg: QSAConfig, device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build a read-only pair that can be shared across QSA layers."""
+        positions = torch.arange(cfg.max_seq_len, dtype=torch.float32, device=device)
+        angles = positions[:, None, None] * Qwen4QSA._frequencies(cfg, device)
+        return angles.cos(), angles.sin()
+
+    def __post_init__(self, rope_cache):
         for weight, width in ((self.attn_q_norm, self.cfg.head_dim),
                               (self.attn_k_norm, self.cfg.head_dim),
                               (self.index_q_norm, self.cfg.indexer_head_dim),
                               (self.index_k_norm, self.cfg.indexer_head_dim)):
             if weight.shape != (width,) or weight.device != self.attn_q_norm.device:
                 raise ValueError("Invalid QSA normalization weight shape or device")
-        dim = self.cfg.rotary_dim
-        lanes = torch.arange(0, dim, 2, dtype=torch.float32, device=self.attn_q_norm.device)
-        self._inv_freq = self.cfg.rope_theta ** (-lanes / dim)
-        positions = torch.arange(self.cfg.max_seq_len, dtype=torch.float32, device=lanes.device)
-        angles = positions[:, None, None] * self._inv_freq
-        self._cos_cache = angles.cos()
-        self._sin_cache = angles.sin()
+        device = self.attn_q_norm.device
+        self._inv_freq = self._frequencies(self.cfg, device)
+        if rope_cache is None:
+            rope_cache = self.build_rope_cache(self.cfg, device)
+        shape = (self.cfg.max_seq_len, 1, self.cfg.rotary_dim // 2)
+        if (not isinstance(rope_cache, tuple) or len(rope_cache) != 2
+                or any(not isinstance(t, torch.Tensor) or t.shape != shape
+                       or t.dtype != torch.float32 or t.device != device for t in rope_cache)):
+            raise ValueError(f"Expected two float32 RoPE caches with shape {shape} on {device}")
+        self._cos_cache, self._sin_cache = rope_cache
 
     @classmethod
-    def from_resident(cls, resident, layer=3, *, max_seq_len=1024, kv_dtype=torch.float16):
+    def from_resident(cls, resident, layer=3, *, max_seq_len=1024, kv_dtype=torch.float16,
+                      compact_index_raw: bool = False, rope_cache=None):
         if type(layer) is not int or not 0 <= layer < 40 or layer % 4 != 3:
             raise ValueError("Expected a Qwen4 QSA layer (3, 7, ..., 39)")
-        cfg = QSAConfig(max_seq_len=max_seq_len, kv_dtype=kv_dtype)
+        cfg = QSAConfig(max_seq_len=max_seq_len, kv_dtype=kv_dtype,
+                        compact_index_raw=compact_index_raw)
         prefix = f"blk.{layer}."
 
         device = resident.dense[prefix + "attn_q_norm.weight"].device
@@ -188,6 +231,7 @@ class Qwen4QSA:
             partial(F.linear, weight=dense("indexer.k_proj", (index_width, hidden))),
             dense("attn_q_norm", (cfg.head_dim,)), dense("attn_k_norm", (cfg.head_dim,)),
             dense("indexer.q_norm", (index_width,)), dense("indexer.k_norm", (index_width,)),
+            rope_cache=rope_cache,
         )
 
     @staticmethod
@@ -208,16 +252,18 @@ class Qwen4QSA:
         start = state.seq_len
         first = start // ratio
         count = end // ratio
-        if first == count:
-            return state.indexer_k_pooled[first:first]
         # Carry the incomplete group from the preceding call into the first new pool.
-        members = torch.cat((state.indexer_k_raw[first * ratio:start], raw))
-        groups = members[:(count - first) * ratio].reshape(count - first, ratio, raw.size(-1))
+        members = torch.cat((state._raw_tail(start), raw)) if start % ratio else raw
+        complete = (count - first) * ratio
+        tail = members[complete:]
+        if first == count:
+            return state.indexer_k_pooled[first:first], tail
+        groups = members[:complete].reshape(count - first, ratio, raw.size(-1))
         starts = torch.arange(first, count, device=raw.device) * ratio
         new = self._norm_rope(groups.mean(dim=1, keepdim=True), self.index_k_norm, starts)
-        return new.squeeze(1)
+        return new.squeeze(1), tail
 
-    def _select(self, query, pooled, positions, end):
+    def _rank(self, query, pooled, positions):
         ratio = self.cfg.compress_ratio
         scores = (query @ pooled.T).relu_().sum(dim=1) / math.sqrt(self.cfg.indexer_head_dim)
         blocks = torch.arange(len(pooled), device=query.device)
@@ -225,6 +271,20 @@ class Qwen4QSA:
         n_top = min(len(pooled), self.cfg.indexer_top_k // ratio)
         # Resolve ties in block order, independent of the number of future pools.
         top = scores.argsort(dim=1, descending=True, stable=True)[:, :n_top]
+        return scores, top
+
+    def _decode_indices(self, query, pooled, positions, end):
+        ratio = self.cfg.compress_ratio
+        scores, top = self._rank(query, pooled, positions)
+        blocks = top[scores.gather(1, top).isfinite()].sort().values
+        offsets = torch.arange(ratio, device=query.device)
+        tokens = (blocks[:, None] * ratio + offsets).flatten()
+        tail = torch.arange(end - end % ratio, end, device=query.device)
+        return torch.cat((tokens, tail))
+
+    def _select(self, query, pooled, positions, end):
+        ratio = self.cfg.compress_ratio
+        scores, top = self._rank(query, pooled, positions)
         picked = torch.zeros_like(scores, dtype=torch.bool)
         picked.scatter_(1, top, scores.gather(1, top).isfinite())
         selected = picked.repeat_interleave(ratio, dim=1)
@@ -237,7 +297,7 @@ class Qwen4QSA:
 
     @torch.no_grad()
     def forward(self, x, state: QSAState, *, positions=None, return_intermediates=False,
-                fast_path: bool = False):
+                fast_path: bool = False, sparse_decode: bool = True):
         """Append a contiguous chunk and optionally return (output, trace)."""
         cfg = self.cfg
         if state.cfg != cfg or x.device != state.k_cache.device or x.device != self._inv_freq.device:
@@ -251,6 +311,8 @@ class Qwen4QSA:
         if end > cfg.max_seq_len:
             raise ValueError(f"Sequence length {end} exceeds max_seq_len={cfg.max_seq_len}")
         use_fast = fast_path and not return_intermediates and end <= cfg.indexer_top_k
+        use_sparse = (not use_fast and not return_intermediates and sparse_decode
+                      and len(x) == 1 and end > cfg.indexer_top_k)
         if not use_fast and start > 0 and not state._index_valid:
             raise ValueError("Cannot switch from fast_path to indexed QSA without resetting state")
         pos = slice(start, end)
@@ -268,13 +330,16 @@ class Qwen4QSA:
             if update_index:
                 raw = self._project(self.proj_index_k, x, cfg.indexer_head_dim).float()
                 first = start // cfg.compress_ratio
-                new_pools = self._pool(state, raw, end)
+                new_pools, tail = self._pool(state, raw, end)
             if not use_fast:
                 pooled = torch.cat((state.indexer_k_pooled[:first], new_pools))
                 index_q = self._project(self.proj_index_q, x, cfg.indexer_n_head * cfg.indexer_head_dim)
                 index_q = index_q.reshape(len(x), cfg.indexer_n_head, cfg.indexer_head_dim)
                 index_q = self._norm_rope(index_q, self.index_q_norm, pos)
-                scores, top, mask = self._select(index_q, pooled, pos, end)
+                if use_sparse:
+                    selected = self._decode_indices(index_q, pooled, pos, end)
+                else:
+                    scores, top, mask = self._select(index_q, pooled, pos, end)
 
             full = self._project(self.proj_q, x, cfg.num_heads * 2 * cfg.head_dim)
             q, gate = full.reshape(len(x), cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
@@ -284,12 +349,13 @@ class Qwen4QSA:
             k = self._project(self.proj_k, x, kv_width).reshape(shape)
             k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
             v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
-            if use_fast:
+            if use_fast or use_sparse:
                 # Only the inactive suffix is writable until the output projection succeeds.
                 state.k_cache[start:end].copy_(k)
                 state.v_cache[start:end].copy_(v)
-                keys = state.k_cache[:end].float().transpose(0, 1)
-                values = state.v_cache[:end].float().transpose(0, 1)
+                rows = selected if use_sparse else slice(end)
+                keys = state.k_cache[rows].float().transpose(0, 1)
+                values = state.v_cache[rows].float().transpose(0, 1)
                 causal = start == 0 and len(x) > 1
                 mask = None
                 if start and len(x) > 1:
@@ -311,11 +377,14 @@ class Qwen4QSA:
             gated = (attended * gate.float().sigmoid()).flatten(1).contiguous()
             out = self._project(self.proj_o, gated, cfg.hidden_size)
 
-        if not use_fast:
+        if not (use_fast or use_sparse):
             state.k_cache[start:end].copy_(k)
             state.v_cache[start:end].copy_(v)
         if update_index:
-            state.indexer_k_raw[start:end].copy_(raw)
+            if cfg.compact_index_raw:
+                state._raw_tail(end).copy_(tail)
+            else:
+                state.indexer_k_raw[start:end].copy_(raw)
             state.indexer_k_pooled[first:first + len(new_pools)].copy_(new_pools)
         state._index_valid = update_index
         state.seq_len = end
