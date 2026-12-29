@@ -64,6 +64,44 @@ class SessionTests(unittest.TestCase):
         self.session = self.model.new_session(self.state)
         self.miss([1, 2, 3], "state_desync")
 
+    def test_shared_slot_equal_length_overwrite(self):
+        a = self.session
+        b = self.model.new_session(self.state)
+        a.prefill([1, 2])
+        version = self.state._version
+        b.prefill([3, 4])
+        self.assertGreater(self.state._version, version)
+        a.prefill([1, 2, 5])
+        self.assertEqual((a.hits, a.misses, a.reused_tokens, a.prefilled_tokens), (0, 2, 0, 5))
+        self.aligned([1, 2, 5])
+        fresh = self.model.new_state()
+        self.model.prefill([1, 2, 5], fresh)
+        self.assertEqual(q7.fingerprint(self.state), q7.fingerprint(fresh))
+
+    def test_external_equal_length_changes(self):
+        for action in ("reset", "copy_from", "replace"):
+            with self.subTest(action=action):
+                self.state = self.model.new_state()
+                self.session = self.model.new_session(self.state)
+                self.session.prefill([1, 2])
+                version = self.state._version
+                if action == "reset":
+                    self.state.reset()
+                    self.assertEqual(self.state._version, version + 1)
+                    self.model.prefill([3, 4], self.state)
+                    self.assertEqual(self.state._version, version + 2)
+                else:
+                    other = self.model.new_state()
+                    self.model.new_session(other).prefill([3, 4])
+                    self.assertEqual(other._version, version)
+                    if action == "copy_from":
+                        self.state.copy_from(other)
+                        self.assertEqual(self.state._version, version + 1)
+                        self.assertEqual(other._version, version)
+                    else:
+                        self.session.state = self.state = other
+                self.miss([1, 2, 5], "state_desync")
+
     def test_pending_chain(self):
         s = self.session
         s.prefill([1, 2])
@@ -112,6 +150,7 @@ class SessionTests(unittest.TestCase):
                         s.prefill([9] * 16)
                     prefix = [1, 2, 3]
                     s.prefill(prefix)
+                    version = self.state._version
                     before = q7.fingerprint(self.state)
                     event = Event()
 
@@ -130,8 +169,11 @@ class SessionTests(unittest.TestCase):
                         self.assertTrue(event.is_set())
                     self.aligned(prefix)
                     after = q7.fingerprint(self.state)
+                    self.assertEqual(self.state._version, version)
                     retry = s.generate(ids, max_new_tokens=1)
                     self.assertTrue(retry["prefix_reused"])
+                    self.assertEqual(retry["reused_tokens"], len(prefix))
+                    self.assertEqual(self.state._version, version + 1)
                     self.aligned(ids)
                     self.assertEqual(after, before)
 

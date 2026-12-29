@@ -217,7 +217,8 @@ class TrialTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             out = Path(tmp) / "measure"
             argv = ["--model", tmp, "--dll-dir", tmp, "--out", str(out)]
-            for bad in ("--stage boundary --max-len 4127", "--stage needle --max-len 2303",
+            for bad in ("--stage all --max-len 4127", "--stage boundary --max-len 4127",
+                        "--stage needle --max-len 2303",
                         "--stage perf --max-len 1023", "--max-len 32769", "--duration-s nan",
                         "--duration-s -1", "--threads 65", "--prefill-chunk 257", "--repeats 0",
                         "--binary q5_bridge.dll"):
@@ -232,6 +233,11 @@ class TrialTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"original")
 
     def test_all_dispatch_after_both_reference_exits(self):
+        self.check_all(8192, "PASS")
+        self.check_all(4128, "PASS")
+        self.check_all(4128, "FAIL")
+
+    def check_all(self, cap, reuse_status):
         calls = []
         with TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp).resolve()
@@ -241,16 +247,16 @@ class TrialTests(unittest.TestCase):
             args = q7.build_parser().parse_args([
                 "--model", tmp, "--dll-dir", tmp, "--stage", "all", "--out", str(out),
                 "--threads", "6", "--quick", "--prefill-chunk", "96", "--repeats", "2",
-                "--duration-s", "7"])
+                "--duration-s", "7", "--max-len", str(cap)])
 
             def run(argv, **kwargs):
                 exe, model, ids, dest, *params = argv
                 self.assertTrue(kwargs["check"])
                 self.assertEqual(exe, root / "q7_ref.exe")
-                self.assertEqual(params, ["8192", "32", "6", "248046", "248044"])
+                self.assertEqual(params, [str(cap), "32", "6", "248046", "248044"])
                 size = len(ids.read_text().split())
                 dest.mkdir()
-                meta = dict(mode="B", layers_cpu=40, n_ctx=8192)
+                meta = dict(mode="B", layers_cpu=40, n_ctx=cap)
                 ref = dict(prompt_len=size, tokens=[248046], stop="eos", steps=[dict(top10=[])])
                 (dest / "meta.json").write_text(json.dumps(meta))
                 (dest / "results.jsonl").write_text(json.dumps(ref))
@@ -260,7 +266,7 @@ class TrialTests(unittest.TestCase):
                 if stage == "boundary":
                     params = tuple(len(c["ids"]) for c in params[0])
                 calls.append((stage, capacity, *params))
-                report["sessions"].append(dict(status="PASS"))
+                report["sessions"].append(dict(status=reuse_status if stage == "reuse" else "PASS"))
 
             stack.enter_context(patch.object(cli, "verify_bridge_binary", return_value=(None, "sha")))
             stack.enter_context(patch.object(cli, "load_metadata", return_value=(None, Alphabet())))
@@ -268,12 +274,17 @@ class TrialTests(unittest.TestCase):
             store = stack.enter_context(patch.object(q7, "WeightStore"))
             store.return_value.__enter__.side_effect = lambda: calls.append(("store",))
             stack.enter_context(patch.object(q7, "session", dispatch))
-            q7.main(args)
+            if reuse_status == "FAIL":
+                with self.assertRaisesRegex(ValueError, "Q7 quality failure"):
+                    q7.main(args)
+            else:
+                q7.main(args)
             self.assertEqual(calls, [("exit", 2052), ("exit", 4096), ("store",),
-                                     ("boundary", 8192, 2052, 4096), ("needle", 8192, True),
-                                     ("perf", 1024, 513, 2), ("perf", 8192, 513, 2),
-                                     ("perf", 8192, 8128, 2), ("stability", 8192, 7)])
-            self.assertEqual(json.loads((out / "report.json").read_bytes())["status"], "PASS")
+                                     ("boundary", cap, 2052, 4096), ("needle", cap, True),
+                                     ("perf", 1024, 513, 2), ("perf", cap, 513, 2),
+                                     ("perf", cap, cap - 64, 2), ("stability", cap, 7),
+                                     ("reuse", cap)])
+            self.assertEqual(json.loads((out / "report.json").read_bytes())["status"], reuse_status)
 
 
     @unittest.skipUnless(os.name == "nt", "Requires Windows PowerShell")
@@ -282,7 +293,7 @@ class TrialTests(unittest.TestCase):
         script = r"""
 function New-Item {}
 function Export-Csv { process {} }
-function nvidia-smi { '6000, 32, 40' }
+function nvidia-smi { $global:LASTEXITCODE = 0; '6000, 32, 40' }
 function Get-CimInstance {
     [pscustomobject]@{AvailableMBytes=16384;CommitLimit=16GB;CommittedBytes=1GB}
 }
@@ -297,10 +308,30 @@ try {
         '--stage','needle','--max-len','8192','--model','C:\test path\','--quick')
 } catch { if ($_.Exception.Message -ne 'captured') { throw } else { exit 0 } }
 """
-        proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                              cwd=cli.REPO, capture_output=True, text=True, timeout=30)
+        def run(code):
+            return subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", code],
+                                  cwd=cli.REPO, capture_output=True, text=True, timeout=30)
+
+        direct = r"""
+function git { throw 'unexpected git fallback' }
+function Test-Path($Path) { $Path -like '*/.venvs/q2-win/Scripts/python.exe' }
+function Resolve-Path($Path) {
+    if ($Path -like '*/.venvs/q2-win/Scripts/python.exe') { [pscustomobject]@{Path=$Path} }
+    else { Microsoft.PowerShell.Management\Resolve-Path $Path }
+}
+"""
+        proc = run(script)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         args = json.loads(proc.stdout)
+        clean = run(direct + script)
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        direct_args = json.loads(clean.stdout)
+        self.assertEqual(direct_args[:4] + direct_args[5:], args[:4] + args[5:])
+        self.assertTrue(direct_args[4].replace("\\", "/").endswith('/runs/q7/q7_route_test/measure"'))
+        failed = run(direct + script.replace("$global:LASTEXITCODE = 0", "$global:LASTEXITCODE = 9"))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("No GPU data", failed.stderr)
+        self.assertFalse(failed.stdout)
         self.assertEqual(args[:4], ['"-B"', '"-u"', '"scripts/qwen4_q7.py"', '"--out"'])
         self.assertTrue(args[4].replace("\\", "/").endswith('/runs/q7/q7_route_test/measure"'))
         self.assertEqual(args[5:], ['"--stage"', '"needle"', '"--max-len"', '"8192"',

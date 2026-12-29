@@ -1,6 +1,6 @@
 """Single-sequence Qwen4 text inference over resident GGUF weights."""
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from time import perf_counter
 
@@ -24,12 +24,17 @@ class Qwen4FullState:
     ple: dict[int, PLEState]
     qsa: dict[int, QSAState]
     seq_len: int = 0
+    _version: int = field(default=0, init=False, repr=False, compare=False)
+
+    def _bump(self):
+        self._version += 1
 
     def reset(self):
         for group in (self.gdn, self.ple, self.qsa):
             for layer in group.values():
                 layer.reset()
         self.seq_len = 0
+        self._bump()
 
     def clone(self):
         return Qwen4FullState(
@@ -40,6 +45,8 @@ class Qwen4FullState:
         )
 
     def _publish(self, work):
+        work._version = self._version
+        work._bump()
         self.__dict__ = work.__dict__
 
     def copy_from(self, other):

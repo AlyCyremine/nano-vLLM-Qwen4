@@ -1,6 +1,7 @@
 """Single-device Q3 bindings. All plans on one backend share a serialized arena."""
 import ctypes as C
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -81,6 +82,26 @@ class GroupedBackend(Backend):
 
 
 class Handle:
+    @contextmanager
+    def _construct(self, free_name, *, lease=None):
+        backend = self.backend
+        with backend.lock:
+            backend.live()
+            try:
+                yield
+                backend.children.add(self)
+                if lease is not None:
+                    lease.leases += 1
+            except BaseException as error:
+                try:
+                    if self.ptr:
+                        getattr(backend.lib, free_name)(self.ptr)
+                        self.ptr = None
+                    backend.children.discard(self)
+                except BaseException as cleanup_error:
+                    raise error from cleanup_error
+                raise
+
     def __enter__(self):
         return self
 
@@ -101,13 +122,17 @@ class PackedBank(Handle):
         self.ts = {t.name: t for t in store.tensors.values() if placement(t.name) == "cuda"
                    and t.type not in (0, 30)}
         self.idx = {name: i for i, name in enumerate(self.ts)}
-        arrays = [view(store, t) for t in self.ts.values()]
-        specs = (Spec*len(arrays))(*(spec(t, a) for t, a in zip(self.ts.values(), arrays)))
-        with gpu.lock:
-            gpu.live()
-            gpu.check(gpu.lib.q3_bank(gpu.arena, specs, len(specs), C.byref(self.ptr),
-                                      C.byref(self.allocated)))
-            gpu.children.add(self)
+        arrays = []
+        specs = (Spec * len(self.ts))()
+        try:
+            for i, t in enumerate(self.ts.values()):
+                arrays.append(view(store, t))
+                specs[i] = spec(t, arrays[-1])
+            with self._construct("q3_bank_free"):
+                gpu.check(gpu.lib.q3_bank(gpu.arena, specs, len(specs), C.byref(self.ptr),
+                                          C.byref(self.allocated)))
+        finally:
+            arrays.clear()
 
     def linear(self, name, x, up=None, down=None, *, out=None):
         b = self.backend
@@ -185,15 +210,23 @@ class ExpertLayer(Handle):
         ts = [store.tensors[f"blk.{layer}.ffn_{p}_exps.weight"] for p in ("gate", "up", "down")]
         self.namespace = (REV, layer, tuple(t.dtype for t in ts))
         self.stride = sum(t.expert_stride for t in ts)
-        self.arrays = [view(store, t) for t in ts]
-        specs = (Spec*3)(*(spec(t, a) for t, a in zip(ts, self.arrays)))
-        size = (S*3)()
-        with backend.lock:
-            backend.live()
-            backend.check(backend.lib.q3_experts(backend.arena, specs, int(budget), C.byref(self.ptr), size))
-            self.slots, self.allocated, self.retain = size
-            backend.children.add(self)
-            store.leases += 1
+        self._init_experts(ts, int(budget), view)
+
+    def _init_experts(self, ts, budget, get_view):
+        backend = self.backend
+        self.arrays = []
+        specs = (Spec * 3)()
+        sizes = (S * 3)()
+        try:
+            for i, t in enumerate(ts):
+                self.arrays.append(get_view(self.store, t))
+                specs[i] = spec(t, self.arrays[-1])
+            with self._construct("q3_experts_free", lease=self.store):
+                backend.check(backend.lib.q3_experts(backend.arena, specs, budget, C.byref(self.ptr), sizes))
+                self.slots, self.allocated, self.retain = sizes
+        except BaseException:
+            self.arrays.clear()
+            raise
 
     def reset(self):
         with self.backend.lock:

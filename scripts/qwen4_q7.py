@@ -337,10 +337,9 @@ def session(args, report, spec, tok, store, stage, capacity, *params):
 def main(args):
     cli.resolve_paths(args)
     cap = args.max_len
-    stages = ("boundary", "needle", "perf", "stability") if args.stage == "all" else (args.stage,)
-    minimum = 4128 if "boundary" in stages else 2304 if "needle" in stages else 1024
-    if "reuse" in stages:
-        minimum = 2561
+    stages = ("boundary", "needle", "perf", "stability", "reuse") if args.stage == "all" else (args.stage,)
+    mins = {"boundary": 4128, "needle": 2304, "perf": 1024, "stability": 1024, "reuse": 2561}
+    minimum = max(mins[stage] for stage in stages)
     check(minimum <= cap <= cli.Q7_MAX_LEN, f"Expected --max-len in {minimum}..{cli.Q7_MAX_LEN}")
     check(1 <= args.threads <= 64 and 1 <= args.prefill_chunk <= 256, "Invalid threads or chunk")
     check(args.repeats > 0 and math.isfinite(args.duration_s) and args.duration_s >= 0,

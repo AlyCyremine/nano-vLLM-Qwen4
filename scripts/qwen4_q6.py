@@ -186,6 +186,34 @@ def summarize(rows):
     return result
 
 
+def select_e2_winner(groups):
+    """Return the recommended and fastest-decode configs without mutating the report."""
+    passed, repeatable = [], []
+    for group in groups:
+        if group["status"] != "PASS":
+            continue
+        requests = group.get("requests", ())
+        if any(r.get("phase") == "quality" and not r.get("task_pass") for r in requests):
+            continue
+        passed.append(group)
+        outputs = {tuple(r["tokens"]) for r in requests if r.get("phase") == "measure"}
+        if len(outputs) == 1:
+            repeatable.append(group)
+    check(passed, "No valid E2 policy")
+
+    def decode(group):
+        return group["summary"]["decode_tok_s"]["median"]
+
+    def rank(group):
+        summary = group["summary"]
+        return (summary.get("total_ms", {}).get("median", math.inf),
+                summary.get("ttft_ms", {}).get("median", math.inf), -decode(group))
+
+    winner = min(repeatable or passed, key=rank)
+    fastest = max(passed, key=decode)
+    return winner["config"], fastest["config"]
+
+
 class Benchmark:
     def __init__(self, args, store, report):
         self.args = args
@@ -321,11 +349,9 @@ class Benchmark:
                             "allocation failure", "scratch allocation", "pinned host alloc failed"):
                         raise
                     self.group["failure_kind"] = "memory"
-        passed = [g for g in self.report["stages"]["e2"] if g["status"] == "PASS"]
-        check(passed, "No valid E2 policy")
-        winner = max(passed, key=lambda g: g["summary"]["decode_tok_s"]["median"])
-        self.report["e2_winner"] = winner["config"]
-        return winner["config"]
+        winner, fastest = select_e2_winner(self.report["stages"]["e2"])
+        self.report.update(e2_winner=winner, e2_fastest_decode=fastest)
+        return winner
 
     def e3(self, selected):
         self.report.update(e3_status="FAIL", e3_winner=None, e3_selected=None)

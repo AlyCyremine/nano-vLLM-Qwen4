@@ -90,6 +90,7 @@ class PrefixReuseSession:
         self.model = model
         self.state = model.new_state() if state is None else state
         self.committed_ids: tuple[int, ...] = ()
+        self._bind_state()
         self._bound_fingerprint = self._fingerprint()
         self.hits = self.misses = self.resets = 0
         self.reused_tokens = self.prefilled_tokens = 0
@@ -114,10 +115,17 @@ class PrefixReuseSession:
                     s.indexer_k_raw[:old].zero_()
         self.state.reset()
         self.committed_ids = ()
+        self._bind_state()
         self._bound_fingerprint = self._fingerprint()
         self.resets += 1
 
+    def _bind_state(self):
+        self._bound_state_id = id(self.state)
+        self._bound_version = self.state._version
+
     def _aligned(self, n):
+        if id(self.state) != self._bound_state_id or self.state._version != self._bound_version:
+            return False
         return self.state.seq_len == n and all(s.seq_len == n for s in self.state.qsa.values())
 
     def _miss_reason(self, full, limit):
@@ -164,6 +172,7 @@ class PrefixReuseSession:
             else:
                 self.reset()
             raise
+        self._bind_state()
         if not self._aligned(len(self.committed_ids)):
             self.reset()
             raise RuntimeError("Committed prefix and Qwen4 state lengths disagree")
@@ -379,6 +388,7 @@ class Qwen4Q6Model(nn.Module):
                     s.indexer_k_raw[start:end].zero_()
             raise
         state.gdn, state.ple, state.seq_len = work.gdn, work.ple, work.seq_len
+        state._bump()
 
     def _counters(self):
         return self._store.ple_reads, self._store.read_bytes

@@ -1,6 +1,7 @@
 """Q6 native ABI and fused Qwen4 regression tests on Windows."""
 import ctypes as C
 import gc
+import mmap
 import os
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
@@ -8,15 +9,18 @@ from copy import copy
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from threading import Event
+from threading import Event, RLock
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from nanovllm.layers.hyper_connection import hc_combine, hc_head_mix, hc_mix
 from nanovllm.layers.qwen4_gdn import Qwen4GDN
 from nanovllm.layers.qwen4_moe import route
-from nanovllm.weights.grouped import ExpertLayer, GroupedBackend, P, S, Stats
+from nanovllm.weights import grouped, q6_bridge
+from nanovllm.weights.grouped import ExpertLayer, GroupedBackend, P, PackedBank, S, Stats
 from nanovllm.weights.manifest import WeightStore
 from nanovllm.weights.q6_bridge import (Q6Backend, Q6ExpertLayer, Q6PackedBank,
                                         Q6Resident, Q6Spec)
@@ -39,6 +43,66 @@ def vram():
 def hidden(n):
     gen = torch.Generator().manual_seed(600 + n)
     return torch.randn(n, 4, 2048, generator=gen).to(CUDA)
+
+
+class MappingTests(unittest.TestCase):
+    def mapping(self):
+        store = WeightStore.__new__(WeightStore)
+        store.stack, store.leases = ExitStack(), 0
+        store.maps = [store.stack.enter_context(mmap.mmap(-1, 256))]
+        names = sorted(q6_bridge._BANK_NAMES) + [
+            f"blk.0.ffn_{part}_exps.weight" for part in ("gate", "up", "down")]
+        store.tensors = {name: SimpleNamespace(name=name, part=0, offset=0, size=256,
+                                               dims=(16, 16), type=2, dtype="Q4_0", expert_stride=1)
+                         for name in names}
+        return store
+
+    def test_constructor_failure_and_reload(self):
+        for cls, api in ((ExpertLayer, "q3_experts"), (Q6ExpertLayer, "q3_experts"),
+                         (PackedBank, "q3_bank"), (Q6PackedBank, "q6_bank")):
+            with self.subTest(cls=cls), patch.object(grouped, "LOCK", [(256, 0)]), \
+                    patch.object(torch.cuda, "current_device", return_value=0):
+                self.check_reload(cls, api)
+
+    def check_reload(self, cls, api):
+        expert = api == "q3_experts"
+        args = (0,) if expert else ()
+        freed = []
+
+        def allocate(arena, specs, count, out, sizes):
+            C.cast(out, C.POINTER(P))[0] = 123
+            return status
+
+        backend = Q6Backend.__new__(Q6Backend)
+        backend.gpu, backend.ptr, backend.arena = True, P(1), P(2)
+        backend.lock, backend.children = RLock(), set()
+        backend.lib = SimpleNamespace(q2_error=lambda: b"allocation failure")
+        setattr(backend.lib, api, allocate)
+        setattr(backend.lib, api + "_free", lambda ptr: freed.append(ptr.value))
+        status = -1
+        store = self.mapping()
+        with self.assertRaisesRegex(RuntimeError, "^allocation failure$"):
+            with store:
+                cls(store, backend, *args)
+        self.assertEqual(freed, [123])
+        self.assertEqual((store.leases, len(backend.children)), (0, 0))
+        self.assertTrue(store.maps[0].closed)
+
+        status = 0
+        with self.mapping() as store:
+            with cls(store, backend, *args) as handle:
+                self.assertEqual(backend.children, {handle})
+                self.assertEqual(store.leases, int(expert))
+                if expert:
+                    with self.assertRaisesRegex(RuntimeError, "Active expert views"):
+                        store.close()
+                    with self.assertRaises(BufferError):
+                        store.maps[0].close()
+                    store.maps[0][0] = 42
+                    self.assertEqual([a[0] for a in handle.arrays], [42] * 3)
+            self.assertEqual((store.leases, len(backend.children)), (0, 0))
+        self.assertTrue(store.maps[0].closed)
+        self.assertEqual(freed, [123, 123])
 
 
 class BackendTests(unittest.TestCase):

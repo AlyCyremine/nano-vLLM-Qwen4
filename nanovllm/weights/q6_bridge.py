@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from .bridge import Backend
-from .grouped import (I, P, S, ExpertLayer, GroupedBackend, Handle, Spec, Stats, bindings, spec, view)
+from .grouped import (I, P, S, ExpertLayer, GroupedBackend, Handle, Stats, bindings, view)
 from .manifest import REV, placement
 from nanovllm.engine.memory_plan import MIB, MemoryPlan
 
@@ -88,15 +88,7 @@ class Q6ExpertLayer(ExpertLayer):
             raise ValueError("Invalid expert budget")
         self.store, self.backend, self.ptr = store, backend, P()
         self.namespace = (REV, layer, tuple(t.dtype for t in ts))
-        self.arrays = [view(store, t) for t in ts]
-        specs = (Spec * 3)(*(spec(t, a) for t, a in zip(ts, self.arrays)))
-        sizes = (S * 3)()
-        with backend.lock:
-            backend.live()
-            backend.check(backend.lib.q3_experts(backend.arena, specs, budget, C.byref(self.ptr), sizes))
-            self.slots, self.allocated, self.retain = sizes
-            backend.children.add(self)
-            store.leases += 1
+        self._init_experts(ts, budget, view)
 
 
 def _cancel(cancel):
@@ -158,22 +150,24 @@ class Q6PackedBank(Handle):
                 self.gdn_ids[layer] = Q6LayerIds(*indices(_HC + _GDN + _POST))
         arrays = []
         specs = (Q6Spec * len(self.ts))()
-        for i, t in enumerate(self.ts.values()):
-            raw = view(store, t)
-            dtype = t.type
-            if dtype == 30:
-                # Expand BF16 weight bits into F32 storage by zeroing the low 16 bits.
-                raw = raw.view(np.uint16).astype(np.uint32)
-                raw <<= 16
-                dtype = 0
-            arrays.append(raw)
-            specs[i] = Q6Spec(dtype, len(t.dims), (C.c_int64 * 4)(*t.dims),
-                              raw.nbytes, raw.ctypes.data)
-        with gpu.lock:
-            gpu.live()
-            gpu.check(gpu.lib.q6_bank(gpu.arena, specs, len(specs), C.byref(self.ptr),
-                                      C.byref(self.allocated)))
-            gpu.children.add(self)
+        try:
+            for i, t in enumerate(self.ts.values()):
+                raw = view(store, t)
+                dtype = t.type
+                if dtype == 30:
+                    # Expand BF16 weight bits into F32 storage by zeroing the low 16 bits.
+                    raw = raw.view(np.uint16).astype(np.uint32)
+                    raw <<= 16
+                    dtype = 0
+                arrays.append(raw)
+                specs[i] = Q6Spec(dtype, len(t.dims), (C.c_int64 * 4)(*t.dims),
+                                  raw.nbytes, raw.ctypes.data)
+            with self._construct("q6_bank_free"):
+                gpu.check(gpu.lib.q6_bank(gpu.arena, specs, len(specs), C.byref(self.ptr),
+                                          C.byref(self.allocated)))
+        finally:
+            raw = None
+            arrays.clear()
 
     def close(self):
         with self.backend.lock:

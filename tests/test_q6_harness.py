@@ -30,6 +30,39 @@ def parse(options=""):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_e2_selection_dimensions(self):
+        def group(name, total, ttft, speed, *, quality=True, repeat=True):
+            return dict(status="PASS", config=dict(name=name),
+                        requests=[dict(phase="measure", tokens=[n] * 64, task_pass=True)
+                                  for n in (1, 1 if repeat else 2)] +
+                                 [dict(phase="quality", task_pass=quality)],
+                        summary=dict(total_ms=dict(median=total), ttft_ms=dict(median=ttft),
+                                     decode_tok_s=dict(median=speed)))
+
+        groups = [group("bad quality", 1, 1, 60, quality=False),
+                  group("drift", 2, 1, 50, repeat=False),
+                  group("slow total", 4, 1, 40), group("slow first", 3, 3, 30),
+                  group("slow decode", 3, 2, 10), group("best", 3, 2, 20)]
+        self.assertEqual(q6.select_e2_winner(groups), (dict(name="best"), dict(name="drift")))
+        with self.assertRaisesRegex(ValueError, "No valid E2 policy"):
+            q6.select_e2_winner(groups[:1])
+
+    def test_e2_historical_selection(self):
+        relative = Path("runs/q6/accepted_1229_all/measure/summary.json")
+        path = ROOT / relative
+        if not path.is_file():
+            path = q6.q5.deployment() / relative
+        if not path.is_file():
+            self.skipTest("Historical E2 report unavailable")
+        groups = json.loads(path.read_text(encoding="utf-8"))["stages"]["e2"]
+        winner, fastest = q6.select_e2_winner(groups)
+        self.assertEqual((winner["expert_policy"], winner["cache_mib"]), ("static-gpu-layers", 1536))
+        self.assertEqual((fastest["expert_policy"], fastest["cache_mib"]), ("dynamic-cache", 1536))
+        for config, expected in ((winner, 1), (fastest, 5)):
+            group, = [g for g in groups if g["config"] == config]
+            outputs = {tuple(r["tokens"]) for r in group["requests"] if r["phase"] == "measure"}
+            self.assertEqual(len(outputs), expected)
+
     def test_parser_and_bounds(self):
         args = parse()
         self.assertEqual((args.stage, args.repeats, args.duration_s, args.include_stability),
@@ -182,6 +215,8 @@ class SyntheticModel:
         self.bank.qsa_post_moe_layer()
         if ignore_eos:
             tokens = [18] * (63 if test.short(opts) else 64)
+            if self.calls == 4 and test.drift(opts):
+                tokens[-1] = 19
         else:
             tokens = test.refs[name]["tokens"]
             if name == test.wrong:
@@ -227,6 +262,7 @@ class HarnessTests(unittest.TestCase):
         self.now = 0
         self.oom_policy = self.broken_policy = self.wrong = None
         self.short = lambda opts: False
+        self.drift = lambda opts: False
         self.nonfinite = False
         self.free = 16 * 1024 * q6.MIB
         self.args = parse("--repeats 2")
@@ -326,6 +362,19 @@ class HarnessTests(unittest.TestCase):
                 else:
                     self.assertEqual(row["cuda_ms"], dict(gdn_moe_ms=8, qsa_attn_ms=5))
                     self.assertIsNone(row["q5_wall_ms"])
+
+    def test_e2_fixed_failure_and_decode_leader(self):
+        self.short = lambda opts: opts.expert_policy == "static-gpu-layers" and opts.cache_mib == 1024
+        self.drift = lambda opts: opts.expert_policy == "dynamic-cache" and opts.cache_mib == 1024
+        winner = self.bench.e2()
+        groups = self.stages["e2"]
+        self.assertEqual(groups[2]["status"], "FAIL")
+        self.assertTrue(all(r["task_pass"] == (r["phase"] == "quality")
+                            for r in groups[2]["requests"]))
+        self.assertEqual(groups[5]["status"], "PASS")
+        self.assertEqual(winner, groups[0]["config"])
+        self.assertEqual(self.report["e2_winner"], winner)
+        self.assertEqual(self.report["e2_fastest_decode"], groups[5]["config"])
 
     def test_e2_oom_isolation_and_statistics(self):
         self.oom_policy = "dynamic-cache"
