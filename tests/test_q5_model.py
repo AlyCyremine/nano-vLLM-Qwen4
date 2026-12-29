@@ -27,7 +27,7 @@ from nanovllm.qwen4_config import Qwen4Spec
 from nanovllm.weights.grouped import GroupedBackend
 from nanovllm.weights.manifest import WeightStore, placement
 from nanovllm.weights.tokenizer import Qwen4Tokenizer, render_chat
-from test_q4 import make_unit
+from tests.test_q4 import make_unit
 
 
 MODEL = Path(os.getenv("Q4_MODEL_DIR", ROOT.parent /
