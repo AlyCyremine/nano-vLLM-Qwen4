@@ -298,6 +298,86 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(repeated["tokens"], combined["tokens"])
         self.check_state(state, full)
 
+    def assert_normal_state(self, state):
+        for group in (state.gdn, state.ple, state.qsa):
+            for i, layer in group.items():
+                for name, value in vars(layer).items():
+                    if isinstance(value, torch.Tensor):
+                        self.assertFalse(value.is_inference(), (i, name))
+
+    def test_inference_reset_and_layer_failure(self):
+        m = self.model
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                with torch.inference_mode(fail):
+                    slot = m.new_state()
+                self.assert_normal_state(slot)
+                with torch.inference_mode():
+                    m.prefill([1, 2], slot)
+                    self.assert_normal_state(slot.clone())
+                self.assert_normal_state(slot)
+                layer = next(iter(slot.gdn.values()))
+                version = slot._version
+                if fail:
+                    with torch.inference_mode():
+                        layer.conv_state = layer.conv_state.clone()
+                    self.assertTrue(layer.conv_state.is_inference())
+
+                    def interrupt():
+                        self.assertGreater(slot._version, version)
+                        self.assertTrue(torch.is_inference_mode_enabled())
+                        layer.conv_state.zero_()
+                        raise LookupError("partial reset")
+
+                    with patch.object(layer, "reset", interrupt):
+                        with self.assertRaisesRegex(LookupError, "partial reset"):
+                            slot.reset()
+                    self.assertGreater(slot._version, version)
+                slot.reset()
+                self.assertGreater(slot._version, version)
+                self.assertFalse(slot._busy)
+                fresh = m.new_state()
+                logits = m.prefill(self.prompt, slot)
+                self.assertFalse(logits.is_inference())
+                self.assert_normal_state(slot)
+                torch.testing.assert_close(logits, m.prefill(self.prompt, fresh), atol=0, rtol=0)
+                self.check_state(slot, fresh)
+
+    def test_callback_slot_guard_and_recovery(self):
+        m, slot = self.model, self.state
+        control = m.new_state()
+        for state in (slot, control):
+            m.prefill([1], state)
+            m.forward_chunk([2], state)
+            self.assertFalse(state._busy)
+        version = slot._version
+        with self.assertRaisesRegex(RuntimeError, "slot is busy"):
+            m.generate(self.prompt, slot, max_new_tokens=2, on_token=lambda _: m.prefill([3], slot))
+        self.assertFalse(slot._busy)
+        self.assertEqual(slot._version, version)
+        self.check_state(slot, control)
+        expected = m.generate(self.prompt, control, max_new_tokens=2)
+        seen = []
+
+        def callback(token):
+            seen.append(token)
+            for operation in (lambda: m.prefill([3], slot), lambda: m.forward_chunk([3], slot),
+                              lambda: m.generate([3], slot), slot.reset, lambda: slot.copy_from(control)):
+                with self.assertRaisesRegex(RuntimeError, "slot is busy"):
+                    operation()
+                self.assertTrue(slot._busy)
+                self.assertEqual(slot._version, version)
+
+        out = m.generate(self.prompt, slot, max_new_tokens=2, on_token=callback)
+        self.assertEqual(seen, expected["tokens"])
+        self.assertEqual(out["tokens"], expected["tokens"])
+        self.assertFalse(slot._busy)
+        self.assertEqual(slot._version, version + 1)
+        self.check_state(slot, control)
+        for state in (slot, control):
+            m.forward_chunk(seen[-1:], state)
+        self.check_state(slot, control)
+
     def test_stop_ids_and_ignore_eos(self):
         for token in EOS + EOG:
             for ignore in (False, True):

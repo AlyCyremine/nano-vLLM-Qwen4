@@ -102,6 +102,156 @@ class SessionTests(unittest.TestCase):
                         self.session.state = self.state = other
                 self.miss([1, 2, 5], "state_desync")
 
+    def assert_normal_state(self, state):
+        for group in (state.gdn, state.ple, state.qsa):
+            for i, layer in group.items():
+                for name, value in vars(layer).items():
+                    if isinstance(value, torch.Tensor):
+                        self.assertFalse(value.is_inference(), (i, name))
+
+    def test_reset_after_inference_and_partial_failure(self):
+        self.check_reset_recovery(inference_slot=False)
+
+    def test_reset_inference_allocated_slot(self):
+        self.check_reset_recovery(inference_slot=True)
+
+    def check_reset_recovery(self, *, inference_slot):
+        for action in ("session", "state", "cache_failure", "layer_failure"):
+            with self.subTest(action=action):
+                with torch.inference_mode(inference_slot):
+                    s = self.model.new_session()
+                self.assert_normal_state(s.state)
+                with torch.inference_mode():
+                    s.prefill([1, 2])
+                slot = s.state
+                self.assert_normal_state(slot)
+                version = slot._version
+                cache = slot.qsa[3].k_cache
+                if action == "cache_failure":
+                    zero = torch.Tensor.zero_
+
+                    def fail_after_row(t):
+                        if t.data_ptr() == cache.data_ptr():
+                            self.assertTrue(torch.is_inference_mode_enabled())
+                            self.assertGreater(slot._version, version)
+                            self.assertEqual(s.committed_ids, ())
+                            self.assertIsNone(s._bound_version)
+                            zero(t[:1])
+                            raise LookupError("partial cache")
+                        return zero(t)
+
+                    with patch.object(torch.Tensor, "zero_", fail_after_row):
+                        with self.assertRaisesRegex(LookupError, "partial cache"):
+                            s.reset()
+                    self.assertIsNone(s._bound_version)
+                    self.assertEqual(s.committed_ids, ())
+                elif action == "layer_failure":
+                    layer = next(iter(slot.gdn.values()))
+                    reset = layer.reset
+
+                    def fail_after_layer():
+                        self.assertTrue(torch.is_inference_mode_enabled())
+                        self.assertGreater(slot._version, version)
+                        reset()
+                        raise LookupError("partial layer")
+
+                    with patch.object(layer, "reset", fail_after_layer):
+                        with self.assertRaisesRegex(LookupError, "partial layer"):
+                            slot.reset()
+                    self.assertNotEqual(s._bound_version, slot._version)
+                elif action == "state":
+                    slot.reset()
+                else:
+                    s.reset()
+                    self.assertEqual(s.committed_ids, ())
+                self.assertGreater(slot._version, version)
+                fresh = self.model.new_session()
+                ids = [1, 2, 3]
+                logits = s.prefill(ids)
+                self.assertFalse(logits.is_inference())
+                self.assert_normal_state(slot)
+                torch.testing.assert_close(logits, fresh.prefill(ids), atol=0, rtol=0)
+                self.assertEqual((s.hits, s.misses, s.reused_tokens), (0, 2, 0))
+                self.assertEqual(s.committed_ids, tuple(ids))
+                self.assertEqual(q7.fingerprint(slot), q7.fingerprint(fresh.state))
+
+    def test_reset_external_inference_cache(self):
+        s = self.session
+        s.prefill([1, 2])
+        version = s.state._version
+        layer = s.state.qsa[3]
+        with torch.inference_mode():
+            layer.k_cache = torch.ones_like(layer.k_cache)
+        self.assertTrue(layer.k_cache.is_inference())
+        s.reset()
+        self.assertGreater(s.state._version, version)
+        self.aligned([])
+        self.assertEqual(layer.k_cache[:2].count_nonzero().item(), 0)
+
+    def test_rollback_outside_inference(self):
+        with torch.inference_mode():
+            s = self.model.new_session()
+            s.prefill([1, 2])
+            layer = s.state.qsa[3]
+            layer.k_cache = layer.k_cache.clone()
+            self.assertTrue(layer.k_cache.is_inference())
+        slot = s.state
+        before = q7.fingerprint(slot), slot._version
+        with self.assertRaisesRegex(LookupError, "abort"):
+            with self.model._transaction(slot) as work:
+                with torch.inference_mode():
+                    self.model._run(torch.tensor([3, 4]), work, prefill_chunk=2)
+                self.assertEqual(slot.qsa[3].seq_len, 4)
+                raise LookupError("abort")
+        self.assertFalse(slot._busy)
+        self.assertEqual((q7.fingerprint(slot), slot._version), before)
+        with torch.inference_mode():
+            s.prefill([1, 2, 3])
+        self.assertEqual(s.hits, 1)
+
+    def test_callback_reentry_and_retry(self):
+        m, slot, s = self.model, self.state, self.session
+        s.prefill([1, 2])
+        other = m.new_session(slot)
+        before = q7.fingerprint(slot), slot._version
+        ids = [1, 2, 3]
+        with self.assertRaisesRegex(RuntimeError, "slot is busy"):
+            s.generate(ids, max_new_tokens=2, on_token=lambda _: other.reset())
+        self.assertFalse(slot._busy)
+        self.aligned([1, 2])
+        self.assertEqual((q7.fingerprint(slot), slot._version), before)
+        control = m.new_session()
+        control.prefill([1, 2])
+        expected = control.generate(ids, max_new_tokens=2, ignore_eos=True)
+        seen = []
+
+        def callback(token):
+            seen.append(token)
+            self.assertTrue(slot._busy)
+            snapshot = q7.fingerprint(slot)
+            for operation in (lambda: other.prefill([5]), lambda: other.generate([5]),
+                              other.reset, lambda: s.prefill(ids), lambda: m.prefill([5], slot),
+                              lambda: m.forward_chunk([5], slot), lambda: m.generate([5], slot),
+                              slot.reset, lambda: slot.copy_from(control.state)):
+                with self.assertRaisesRegex(RuntimeError, "slot is busy"):
+                    operation()
+                self.assertTrue(slot._busy)
+            self.assertEqual(q7.fingerprint(slot), snapshot)
+            self.assertEqual(slot._version, before[1])
+            self.assertEqual((other.hits, other.misses, other.resets), (0, 0, 0))
+
+        out = s.generate(ids, max_new_tokens=2, ignore_eos=True, on_token=callback)
+        self.assertFalse(slot._busy)
+        self.assertTrue(out["prefix_reused"])
+        self.assertEqual(seen, expected["tokens"])
+        self.assertEqual(out["tokens"], expected["tokens"])
+        self.aligned(ids + seen[:-1])
+        self.assertEqual(q7.fingerprint(slot), q7.fingerprint(control.state))
+        follow = ids + seen + [6]
+        torch.testing.assert_close(s.prefill(follow), control.prefill(follow), atol=0, rtol=0)
+        self.assertEqual((s.hits, s.reused_tokens), (2, 6))
+        self.assertEqual(q7.fingerprint(slot), q7.fingerprint(control.state))
+
     def test_pending_chain(self):
         s = self.session
         s.prefill([1, 2])

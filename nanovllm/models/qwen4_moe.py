@@ -1,5 +1,5 @@
 """Single-sequence Qwen4 text inference over resident GGUF weights."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from time import perf_counter
@@ -24,32 +24,52 @@ class Qwen4FullState:
     ple: dict[int, PLEState]
     qsa: dict[int, QSAState]
     seq_len: int = 0
+    _busy: bool = field(default=False, init=False, repr=False, compare=False)
     _version: int = field(default=0, init=False, repr=False, compare=False)
+
+    def _check_idle(self):
+        if self._busy:
+            raise RuntimeError("Qwen4 state slot is busy")
+
+    @contextmanager
+    def _acquire(self):
+        self._check_idle()
+        self._busy = True
+        try:
+            yield
+        finally:
+            self._busy = False
 
     def _bump(self):
         self._version += 1
 
     def reset(self):
-        for group in (self.gdn, self.ple, self.qsa):
-            for layer in group.values():
-                layer.reset()
-        self.seq_len = 0
+        self._check_idle()
         self._bump()
+        self.seq_len = 0
+        with torch.inference_mode():
+            for group in (self.gdn, self.ple, self.qsa):
+                for layer in group.values():
+                    layer.reset()
 
     def clone(self):
-        return Qwen4FullState(
-            {i: s.clone() for i, s in self.gdn.items()},
-            {i: s.clone() for i, s in self.ple.items()},
-            {i: s.clone() for i, s in self.qsa.items()},
-            self.seq_len,
-        )
+        # Mutable state can outlive the inference context that created it.
+        with torch.inference_mode(False), torch.no_grad():
+            return Qwen4FullState(
+                {i: s.clone() for i, s in self.gdn.items()},
+                {i: s.clone() for i, s in self.ple.items()},
+                {i: s.clone() for i, s in self.qsa.items()},
+                self.seq_len,
+            )
 
     def _publish(self, work):
+        work._busy = self._busy
         work._version = self._version
         work._bump()
         self.__dict__ = work.__dict__
 
     def copy_from(self, other):
+        self._check_idle()
         if (not isinstance(other, Qwen4FullState) or type(other.seq_len) is not int
                 or other.seq_len < 0 or any(
                     s.seq_len != other.seq_len or other.seq_len > s.cfg.max_seq_len
@@ -196,24 +216,27 @@ class Qwen4TextModel(nn.Module):
                 requested = torch.device("cuda", torch.cuda.current_device())
             if requested != target:
                 raise ValueError("State device must match the model weights")
-        gdn, ple, qsa = {}, {}, {}
-        for i, block in enumerate(self.blocks):
-            if block.ple is not None:
-                if block.ple.device != target:
-                    raise ValueError("Inconsistent PLE device")
-                ple[i] = PLEState.zeros(block.ple.cfg, target)
-            if i % 4 == 3:
-                if block.mixer.attn_q_norm.device != target:
-                    raise ValueError("Inconsistent QSA device")
-                qsa[i] = QSAState.zeros(block.mixer.cfg, target)
-            else:
-                gdn[i] = block.mixer.new_state()
-                if gdn[i].conv_state.device != target:
-                    raise ValueError("Inconsistent GDN device")
-        return Qwen4FullState(gdn, ple, qsa)
+        with torch.inference_mode(False), torch.no_grad():
+            gdn, ple, qsa = {}, {}, {}
+            for i, block in enumerate(self.blocks):
+                if block.ple is not None:
+                    if block.ple.device != target:
+                        raise ValueError("Inconsistent PLE device")
+                    ple[i] = PLEState.zeros(block.ple.cfg, target)
+                if i % 4 == 3:
+                    if block.mixer.attn_q_norm.device != target:
+                        raise ValueError("Inconsistent QSA device")
+                    qsa[i] = QSAState.zeros(block.mixer.cfg, target)
+                else:
+                    gdn[i] = block.mixer.new_state()
+                    if gdn[i].conv_state.device != target:
+                        raise ValueError("Inconsistent GDN device")
+            return Qwen4FullState(gdn, ple, qsa)
 
     def _validate_state(self, state, count):
         self._check_open()
+        if isinstance(state, Qwen4FullState):
+            state._check_idle()
         if (not isinstance(state, Qwen4FullState) or type(state.seq_len) is not int
                 or state.seq_len < 0 or state.ple.keys() != set(self.ple_indices)
                 or state.qsa.keys() != set(range(3, len(self.blocks), 4))
@@ -328,12 +351,13 @@ class Qwen4TextModel(nn.Module):
         ids = _token_ids(token_ids)
         _check_chunk(len(ids))
         self._validate_state(state, len(ids))
-        _check_cancel(cancel)
-        work = state.clone()
-        result = self._run(ids, work, prefill_chunk=len(ids), compute_logits=compute_logits,
-                           all_logits=all_logits, cancel=cancel, record_nodes=record_nodes,
-                           profile=profile, gdn_mode=gdn_mode, chunk_size=chunk_size)
-        state._publish(work)
+        with state._acquire():
+            _check_cancel(cancel)
+            work = state.clone()
+            result = self._run(ids, work, prefill_chunk=len(ids), compute_logits=compute_logits,
+                               all_logits=all_logits, cancel=cancel, record_nodes=record_nodes,
+                               profile=profile, gdn_mode=gdn_mode, chunk_size=chunk_size)
+            state._publish(work)
         return result
 
     @torch.no_grad()
@@ -343,11 +367,12 @@ class Qwen4TextModel(nn.Module):
         _check_chunk(prefill_chunk)
         ids = _token_ids(token_ids)
         self._validate_state(state, len(ids))
-        _check_cancel(cancel)
-        work = state.clone()
-        result = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel,
-                           record_nodes=record_nodes, profile=profile)
-        state._publish(work)
+        with state._acquire():
+            _check_cancel(cancel)
+            work = state.clone()
+            result = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel,
+                               record_nodes=record_nodes, profile=profile)
+            state._publish(work)
         return result
 
     @torch.no_grad()
@@ -383,47 +408,48 @@ class Qwen4TextModel(nn.Module):
         if not limit:
             return result
 
-        _check_cancel(cancel)
-        reads, size = self._counters()
-        started = perf_counter()
-        work = state.clone()
-        step_start = started
-        for step in range(limit):
-            output = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel, profile=profile)
-            if profile:
-                logits, timings = output
-                result["profile"].append(timings)
-            else:
-                logits = output
-            scores = logits[0]
-            if step == 0:
-                result["prefill_ms"] = (perf_counter() - started) * 1000
-            if forced is None:
-                token = scores.argmax().item()
-            else:
-                token = forced[step]
-                result["forced_trace"].append(_forced_step(scores, token))
-            elapsed = (perf_counter() - step_start) * 1000
-            if step == 0:
-                result["first_token_ms"] = elapsed
-            else:
-                result["decode_step_ms"].append(elapsed)
+        with state._acquire():
             _check_cancel(cancel)
-            result["tokens"].append(token)
-            if on_token is not None:
-                on_token(token)
-            if not ignore_eos and token in stops:
-                result["stop_reason"] = "eos"
-                result["early_eos"] = step + 1 < limit
-                break
-            ids = torch.tensor([token], dtype=torch.int64)
-            step_start = perf_counter()
+            reads, size = self._counters()
+            started = perf_counter()
+            work = state.clone()
+            step_start = started
+            for step in range(limit):
+                output = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel, profile=profile)
+                if profile:
+                    logits, timings = output
+                    result["profile"].append(timings)
+                else:
+                    logits = output
+                scores = logits[0]
+                if step == 0:
+                    result["prefill_ms"] = (perf_counter() - started) * 1000
+                if forced is None:
+                    token = scores.argmax().item()
+                else:
+                    token = forced[step]
+                    result["forced_trace"].append(_forced_step(scores, token))
+                elapsed = (perf_counter() - step_start) * 1000
+                if step == 0:
+                    result["first_token_ms"] = elapsed
+                else:
+                    result["decode_step_ms"].append(elapsed)
+                _check_cancel(cancel)
+                result["tokens"].append(token)
+                if on_token is not None:
+                    on_token(token)
+                if not ignore_eos and token in stops:
+                    result["stop_reason"] = "eos"
+                    result["early_eos"] = step + 1 < limit
+                    break
+                ids = torch.tensor([token], dtype=torch.int64)
+                step_start = perf_counter()
 
-        steps = result["decode_step_ms"]
-        if steps:
-            result["decode_tok_s"] = 1000 * len(steps) / sum(steps)
-        end_reads, end_size = self._counters()
-        result.update(ple_reads=end_reads - reads, read_bytes=end_size - size)
-        _check_cancel(cancel)
-        state._publish(work)
+            steps = result["decode_step_ms"]
+            if steps:
+                result["decode_tok_s"] = 1000 * len(steps) / sum(steps)
+            end_reads, end_size = self._counters()
+            result.update(ple_reads=end_reads - reads, read_bytes=end_size - size)
+            _check_cancel(cancel)
+            state._publish(work)
         return result

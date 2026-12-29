@@ -102,21 +102,26 @@ class PrefixReuseSession:
         return id(model), model.fast_qsa, model.sparse_decode, model.chunked_attn, slots
 
     def reset(self):
+        self.state._check_idle()
+        self.committed_ids = ()
+        self._bound_version = None
+        self.state._bump()
         # Rollback clears touched rows, so discard the old active range first.
         old = max((self.state.seq_len, *(s.seq_len for s in self.state.qsa.values())), default=0)
-        if old > 0:
-            for s in self.state.qsa.values():
-                s.k_cache[:old].zero_()
-                s.v_cache[:old].zero_()
-                s.indexer_k_pooled[:old // s.cfg.compress_ratio].zero_()
-                if s.cfg.compact_index_raw:
-                    s.indexer_k_raw.zero_()
-                else:
-                    s.indexer_k_raw[:old].zero_()
-        self.state.reset()
-        self.committed_ids = ()
+        with torch.inference_mode():
+            if old > 0:
+                for s in self.state.qsa.values():
+                    s.k_cache[:old].zero_()
+                    s.v_cache[:old].zero_()
+                    s.indexer_k_pooled[:old // s.cfg.compress_ratio].zero_()
+                    if s.cfg.compact_index_raw:
+                        s.indexer_k_raw.zero_()
+                    else:
+                        s.indexer_k_raw[:old].zero_()
+            self.state.reset()
+        fingerprint = self._fingerprint()
         self._bind_state()
-        self._bound_fingerprint = self._fingerprint()
+        self._bound_fingerprint = fingerprint
         self.resets += 1
 
     def _bind_state(self):
@@ -147,6 +152,7 @@ class PrefixReuseSession:
         return None
 
     def _execute(self, ids, limit, **kwargs):
+        self.state._check_idle()
         full = tuple(ids.tolist())
         prefill_only = limit is None
         reason = self._miss_reason(full, 0 if prefill_only else limit)
@@ -344,14 +350,17 @@ class Qwen4Q6Model(nn.Module):
                 requested = torch.device("cuda", torch.cuda.current_device())
             if requested != target:
                 raise ValueError("State device must match the model weights")
-        return Qwen4FullState(
-            {i: GDNState.zeros(8192, 4, 32, 128, 128, target) for i in _GDN},
-            {1: PLEState.zeros(self.ple.cfg, target)},
-            {i: QSAState.zeros(self.qsa[i].cfg, target) for i in _QSA},
-        )
+        with torch.inference_mode(False), torch.no_grad():
+            return Qwen4FullState(
+                {i: GDNState.zeros(8192, 4, 32, 128, 128, target) for i in _GDN},
+                {1: PLEState.zeros(self.ple.cfg, target)},
+                {i: QSAState.zeros(self.qsa[i].cfg, target) for i in _QSA},
+            )
 
     def _validate_state(self, state, count):
         self._check_open()
+        if isinstance(state, Qwen4FullState):
+            state._check_idle()
         if (not isinstance(state, Qwen4FullState) or type(state.seq_len) is not int
                 or state.seq_len < 0 or state.ple.keys() != {1}
                 or state.qsa.keys() != set(_QSA) or state.gdn.keys() != set(_GDN)):
@@ -363,32 +372,35 @@ class Qwen4Q6Model(nn.Module):
 
     @contextmanager
     def _transaction(self, state):
-        start = state.seq_len
-        work = Qwen4FullState({i: s.clone() for i, s in state.gdn.items()},
-                              {i: s.clone() for i, s in state.ple.items()}, state.qsa, start)
-        snaps = {i: s.snapshot_commit() for i, s in state.qsa.items()}
-        # Compact scratch rows outside the partial group can also contain old data.
-        spare = {i: s.indexer_k_raw[start % s.cfg.compress_ratio:].clone()
-                 for i, s in state.qsa.items() if s.cfg.compact_index_raw}
-        work._dirty_end = start
-        try:
-            yield work
-        except BaseException:
-            touched = max((s.seq_len for s in state.qsa.values()), default=start)
-            for i, s in state.qsa.items():
-                end = min(max(touched, work._dirty_end), s.cfg.max_seq_len)
-                ratio = s.cfg.compress_ratio
-                s.restore_commit(snaps[i])
-                s.k_cache[start:end].zero_()
-                s.v_cache[start:end].zero_()
-                s.indexer_k_pooled[start // ratio:end // ratio].zero_()
-                if s.cfg.compact_index_raw:
-                    s.indexer_k_raw[start % ratio:].copy_(spare[i])
-                else:
-                    s.indexer_k_raw[start:end].zero_()
-            raise
-        state.gdn, state.ple, state.seq_len = work.gdn, work.ple, work.seq_len
-        state._bump()
+        with state._acquire():
+            start = state.seq_len
+            with torch.inference_mode(False), torch.no_grad():
+                work = Qwen4FullState({i: s.clone() for i, s in state.gdn.items()},
+                                      {i: s.clone() for i, s in state.ple.items()}, state.qsa, start)
+                snaps = {i: s.snapshot_commit() for i, s in state.qsa.items()}
+                # Compact scratch rows outside the partial group can also contain old data.
+                spare = {i: s.indexer_k_raw[start % s.cfg.compress_ratio:].clone()
+                         for i, s in state.qsa.items() if s.cfg.compact_index_raw}
+            work._dirty_end = start
+            try:
+                yield work
+            except BaseException:
+                with torch.inference_mode():
+                    touched = max((s.seq_len for s in state.qsa.values()), default=start)
+                    for i, s in state.qsa.items():
+                        end = min(max(touched, work._dirty_end), s.cfg.max_seq_len)
+                        ratio = s.cfg.compress_ratio
+                        s.restore_commit(snaps[i])
+                        s.k_cache[start:end].zero_()
+                        s.v_cache[start:end].zero_()
+                        s.indexer_k_pooled[start // ratio:end // ratio].zero_()
+                        if s.cfg.compact_index_raw:
+                            s.indexer_k_raw[start % ratio:].copy_(spare[i])
+                        else:
+                            s.indexer_k_raw[start:end].zero_()
+                raise
+            state.gdn, state.ple, state.seq_len = work.gdn, work.ple, work.seq_len
+            state._bump()
 
     def _counters(self):
         return self._store.ple_reads, self._store.read_bytes
