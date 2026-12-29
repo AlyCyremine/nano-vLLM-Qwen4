@@ -14,7 +14,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 from nanovllm.qwen4_config import Qwen4Spec
-from nanovllm.weights.tokenizer import Qwen4Tokenizer, render_chat
+from nanovllm.weights.tokenizer import Qwen4Tokenizer, render_chat, render_followup
 
 Q7_MAX_LEN = 32768
 VOCAB_SIZE = 248320
@@ -50,6 +50,8 @@ def build_parser():
                         help="Allow locally rebuilt bridges with a different SHA-256")
     parser.add_argument("--engine-mode", choices=("q5", "q6"), default="q5")
     parser.add_argument("--no-fast-qsa", action="store_true")
+    parser.add_argument("--reuse-prefix", action="store_true")
+    parser.add_argument("--multi-turn", action="store_true")
     parser.add_argument("--max-len", type=int, default=1024)
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--max-new-tokens", type=int, default=64)
@@ -104,6 +106,13 @@ def max_allowed_length(args):
 
 
 def validate_args(args):
+    if getattr(args, "reuse_prefix", False) and args.engine_mode != "q6":
+        raise ValueError("--reuse-prefix requires --engine-mode q6")
+    if getattr(args, "multi_turn", False):
+        if not args.reuse_prefix:
+            raise ValueError("--multi-turn requires --reuse-prefix")
+        if not args.prompt or args.ids or args.ids_file:
+            raise ValueError("--multi-turn requires --prompt only, without --ids or --ids-file")
     if args.enable_mtp:
         raise ValueError("--enable-mtp is unsupported")
     if args.image is not None or args.video is not None:
@@ -221,9 +230,10 @@ def load_model(stack, store, spec, args, *, max_len=1024, threads=8):
 
 def run_request(model, tokenizer, state, prompt_ids, *, max_new_tokens=64, max_context=1024,
                 prefill_chunk=128, ignore_eos=False, stream=False, cancel=None, on_token=None,
-                enable_thinking=False):
-    """Reset the slot and measure the first visible, complete UTF-8 output."""
-    state.reset()
+                enable_thinking=False, session=None):
+    """Measure first visible UTF-8 output, letting an optional session manage the slot."""
+    if session is None:
+        state.reset()
     emitted = []
     visible = ""
     first_text_ms = None
@@ -250,10 +260,11 @@ def run_request(model, tokenizer, state, prompt_ids, *, max_new_tokens=64, max_c
             on_token(token)
 
     started = perf_counter()
-    result = model.generate(prompt_ids, state, max_new_tokens=max_new_tokens,
-                            max_context=max_context, prefill_chunk=prefill_chunk,
-                            stop_token_ids=tokenizer.eos_token_ids, ignore_eos=ignore_eos,
-                            cancel=cancel, on_token=receive)
+    options = dict(max_new_tokens=max_new_tokens, max_context=max_context,
+                   prefill_chunk=prefill_chunk, stop_token_ids=tokenizer.eos_token_ids,
+                   ignore_eos=ignore_eos, cancel=cancel, on_token=receive)
+    result = (model.generate(prompt_ids, state, **options) if session is None
+              else session.generate(prompt_ids, **options))
     text = tokenizer.decode(result["tokens"], skip_special_tokens=True)
     publish(text)
     steps = result["decode_step_ms"]
@@ -281,6 +292,10 @@ def runtime_metadata(args):
     # Preserve the original default 1K diagnostic schema.
     if getattr(args, "max_len", 1024) != 1024:
         runtime["max_len"] = args.max_len
+    if getattr(args, "reuse_prefix", False):
+        runtime["reuse_prefix"] = True
+        if getattr(args, "multi_turn", False):
+            runtime["multi_turn"] = True
     path = getattr(args, "dll_path", None)
     runtime.update(dll_path=str(path) if path else None, git_commit=commit, git_dirty=dirty,
                    fast_qsa=runtime["engine_mode"] == "q6" and not getattr(args, "no_fast_qsa", False))
@@ -294,17 +309,45 @@ def check_capacity(model, state, length):
         raise RuntimeError("QSA slot capacity mismatch")
 
 
+def followup_ids(tokenizer, previous, tokens, prompt, *, enable_thinking=False):
+    reply = list(tokens)
+    if reply and reply[-1] == 248044:
+        reply[-1] = 248046
+    elif not reply or reply[-1] != 248046:
+        reply.append(248046)
+    return previous + reply + tokenizer.encode(render_followup(prompt, enable_thinking=enable_thinking))
+
+
 def serve(model, tokenizer, requests, args, load_s):
     state = model.new_state()
     if getattr(args, "engine_mode", "q5") == "q6":
         check_capacity(model, state, args.max_len)
     runtime = runtime_metadata(args)
     report = dict(load_s=load_s, runtime=runtime, requests=[])
-    for ids in requests:
+    options = {}
+    if getattr(args, "reuse_prefix", False):
+        options["session"] = model.new_session(state)
+    multi = getattr(args, "multi_turn", False)
+    previous = None
+    for turn, request in enumerate(args.prompt if multi else requests):
+        if multi:
+            if turn == 0:
+                ids = requests[0]
+            else:
+                ids = followup_ids(tokenizer, previous, report["requests"][-1]["tokens"],
+                                   request, enable_thinking=args.enable_thinking)
+            try:
+                validate_ids(ids, args.max_len)
+            except ValueError as exc:
+                detail = f"Turn {turn + 1} ({len(ids)} tokens, --max-len {args.max_len})"
+                raise ValueError(f"{detail}: {exc}") from exc
+            previous = ids
+        else:
+            ids = request
         result = run_request(model, tokenizer, state, ids, max_new_tokens=args.max_new_tokens,
                              max_context=args.max_len, prefill_chunk=args.prefill_chunk,
                              ignore_eos=args.ignore_eos, stream=args.stream,
-                             enable_thinking=args.enable_thinking)
+                             enable_thinking=args.enable_thinking, **options)
         report["requests"].append(result)
         if not args.stream:
             sys.stdout.write(result["text"])
@@ -335,9 +378,10 @@ def main(argv=None):
         fixed = validate_args(args)
         resolve_paths(args)
         spec, tokenizer = load_metadata(args.config_dir)
+        prompts = args.prompt[:1] if args.multi_turn else args.prompt
         requests = [tokenizer.encode(render_chat(prompt, system=args.system,
                                                 enable_thinking=args.enable_thinking))
-                    for prompt in args.prompt] + fixed
+                    for prompt in prompts] + fixed
         for ids in requests:
             validate_ids(ids, args.max_len)
             tokenizer.decode(ids)

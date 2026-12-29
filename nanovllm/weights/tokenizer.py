@@ -66,9 +66,16 @@ def render_chat(prompt, *, enable_thinking=False, system=None):
     return f"{header}<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{suffix}"
 
 
+def render_followup(prompt, *, enable_thinking=False):
+    """Continue immediately after an assistant's <|im_end|>."""
+    suffix = "<think>" if enable_thinking else "<think></think>"
+    return f"\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{suffix}"
+
+
 class Qwen4Tokenizer:
     eos_token_ids = (248046, 248044)
     render_chat = staticmethod(render_chat)
+    render_followup = staticmethod(render_followup)
 
     @classmethod
     def from_dir(cls, config_dir):

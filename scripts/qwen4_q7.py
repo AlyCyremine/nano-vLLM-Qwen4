@@ -30,7 +30,7 @@ def build_parser():
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--duration-s", type=float, default=300)
-    parser.add_argument("--stage", choices=("boundary", "needle", "perf", "stability", "all"),
+    parser.add_argument("--stage", choices=("boundary", "needle", "perf", "stability", "reuse", "all"),
                         default="all")
     parser.add_argument("--quick", action="store_true")
     return parser
@@ -45,7 +45,8 @@ def prompt(tok, size, seed=17, depth=.5, kind="key", crossing=None):
         value += ", amber!\nBlue: 7?"
         record = f"\nBEGIN {key}\n{value}\nEND {key}\n"
         query = (f"\nCopy the passage between BEGIN {key} and END {key} verbatim. "
-                 "Preserve punctuation and line breaks. Output only the passage.")
+                 "Preserve punctuation and line breaks. Output only the passage."
+                 " Do not include the BEGIN or END lines.")
     else:
         record = f"\nAccess code for {key}: {value}\n"
         query = f"\nWhat is the access code for {key}? Output only the code."
@@ -161,16 +162,18 @@ class Trial:
         self.opts, self.group = opts, group
         self.capacity, self.chunk = opts.max_len, opts.prefill_chunk
 
-    def request(self, name, ids, *, limit=64, fixed=False, expected=None, phase=None):
+    def request(self, name, ids, *, limit=64, fixed=False, expected=None, phase=None, session=None):
         torch.cuda.reset_peak_memory_stats()
         start = perf_counter()
+        options = {} if session is None else {"session": session}
         row = cli.run_request(self.model, self.tok, self.state, ids, max_new_tokens=limit,
-                              max_context=self.capacity, prefill_chunk=self.chunk, ignore_eos=fixed)
+                              max_context=self.capacity, prefill_chunk=self.chunk, ignore_eos=fixed,
+                              **options)
         ok = (len(row["tokens"]) == limit and row["stop_reason"] == "max_new_tokens"
               if fixed else row["text"] == expected and row["stop_reason"] == "eos")
         row.update(case=name, phase=phase, expected=expected, task_pass=ok,
                    total_ms=(perf_counter() - start) * 1000, ttft_ms=row["first_token_ms"],
-                   prefill_tok_s=len(ids) * 1000 / row["prefill_ms"],
+                   prefill_tok_s=row.get("prefilled_tokens", len(ids)) * 1000 / row["prefill_ms"],
                    torch_peak_live=torch.cuda.max_memory_allocated(), memory=snapshot())
         self.group["requests"].append(row)
         return row
@@ -241,10 +244,38 @@ class Trial:
                           peak_working_set=max(r["memory"]["process_peak_working_set"]
                                                for r in [cold, *warm]))
 
+    def reuse(self):
+        size = self.capacity - 512
+        first = prompt(self.tok, size, depth=.15)
+        ids = first["ids"]
+        offset = round(size * .85)
+        key, value = "K825391", "V473612"
+        record = self.tok.encode(f"\nAccess code for {key}: {value}\n")
+        ids[offset:offset + len(record)] = record
+        cli.validate_ids(ids, self.capacity)
+        self.group.update(keys=[first["key"], key], offsets=[first["offset"], offset])
+
+        session = self.model.new_session(self.state)
+        one = self.request("turn-1", ids, expected=first["expected"], session=session)
+        one["task_pass"] &= not one["prefix_reused"]
+        query = f"What is the access code for {key}? Output only the code."
+        full = cli.followup_ids(self.tok, ids, one["tokens"], query)
+        cli.validate_ids(full, self.capacity)
+        hot = self.request("turn-2-hot", full, expected=value, phase="hot", session=session)
+        hot["task_pass"] &= (hot["prefix_reused"] and hot["reused_tokens"] > 0
+                             and hot["prefilled_tokens"] < 128)
+        # Without a session run_request resets this same slot before full prefill.
+        cold = self.request("turn-2-cold", full, expected=value, phase="cold")
+        tokens_match = hot["tokens"] == cold["tokens"]
+        cold["task_pass"] &= tokens_match
+        self.group.update(tokens_match=tokens_match,
+                          hot_ttft_ms=hot["ttft_ms"], cold_ttft_ms=cold["ttft_ms"],
+                          speedup=cold["ttft_ms"] / hot["ttft_ms"])
+
     def stability(self, duration):
         short = {name: self.tok.encode(self.tok.render_chat(question)) for name, question in (
             ("math", "Compute 17 * 19. Output only the number."),
-            ("block", "The code in this block is LUNA-27. Output only the code."))}
+            ("block", "The access code in this block is LUNA-27. Output only the access code."))}
         long = prompt(self.tok, self.capacity - 64)
         rows = self.group["requests"]
         samples = self.group["samples"] = []
@@ -308,7 +339,9 @@ def main(args):
     cap = args.max_len
     stages = ("boundary", "needle", "perf", "stability") if args.stage == "all" else (args.stage,)
     minimum = 4128 if "boundary" in stages else 2304 if "needle" in stages else 1024
-    check(minimum <= cap <= cli.Q7_MAX_LEN, f"Expected --max-len in {minimum}..8192")
+    if "reuse" in stages:
+        minimum = 2561
+    check(minimum <= cap <= cli.Q7_MAX_LEN, f"Expected --max-len in {minimum}..{cli.Q7_MAX_LEN}")
     check(1 <= args.threads <= 64 and 1 <= args.prefill_chunk <= 256, "Invalid threads or chunk")
     check(args.repeats > 0 and math.isfinite(args.duration_s) and args.duration_s >= 0,
           "Invalid repeats or duration")
@@ -328,6 +361,8 @@ def main(args):
                 if stage == "perf":
                     for capacity, size in ((1024, 513), (cap, 513), (cap, cap - 64)):
                         session(args, report, spec, tok, store, stage, capacity, size, args.repeats)
+                elif stage == "reuse":
+                    session(args, report, spec, tok, store, stage, cap)
                 else:
                     param = dict(boundary=report.get("reference"), needle=args.quick,
                                  stability=args.duration_s)[stage]

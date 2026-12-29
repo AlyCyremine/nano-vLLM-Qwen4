@@ -83,6 +83,136 @@ class _Profile:
         return timings
 
 
+class PrefixReuseSession:
+    """Own one recurrent slot. Only exact extensions can advance it in place."""
+
+    def __init__(self, model, state=None):
+        self.model = model
+        self.state = model.new_state() if state is None else state
+        self.committed_ids: tuple[int, ...] = ()
+        self._bound_fingerprint = self._fingerprint()
+        self.hits = self.misses = self.resets = 0
+        self.reused_tokens = self.prefilled_tokens = 0
+
+    def _fingerprint(self):
+        model = self.model
+        slots = tuple((i, s.cfg.max_seq_len, s.cfg.kv_dtype)
+                      for i, s in sorted(self.state.qsa.items()))
+        return id(model), model.fast_qsa, model.sparse_decode, model.chunked_attn, slots
+
+    def reset(self):
+        # Rollback clears touched rows, so discard the old active range first.
+        old = max((self.state.seq_len, *(s.seq_len for s in self.state.qsa.values())), default=0)
+        if old > 0:
+            for s in self.state.qsa.values():
+                s.k_cache[:old].zero_()
+                s.v_cache[:old].zero_()
+                s.indexer_k_pooled[:old // s.cfg.compress_ratio].zero_()
+                if s.cfg.compact_index_raw:
+                    s.indexer_k_raw.zero_()
+                else:
+                    s.indexer_k_raw[:old].zero_()
+        self.state.reset()
+        self.committed_ids = ()
+        self._bound_fingerprint = self._fingerprint()
+        self.resets += 1
+
+    def _aligned(self, n):
+        return self.state.seq_len == n and all(s.seq_len == n for s in self.state.qsa.values())
+
+    def _miss_reason(self, full, limit):
+        n = len(self.committed_ids)
+        if not self._aligned(n):
+            return "state_desync"
+        if self._fingerprint() != self._bound_fingerprint:
+            return "config_changed"
+        if not n:
+            return "empty"
+        if len(full) <= n:
+            return "not_extended"
+        if full[:n] != self.committed_ids:
+            return "mismatch"
+        slots = self.state.qsa.values()
+        if (any(not s._index_valid for s in slots)
+                and len(full) + limit > min(s.cfg.indexer_top_k for s in slots)):
+            return "index_invalid"
+        return None
+
+    def _execute(self, ids, limit, **kwargs):
+        full = tuple(ids.tolist())
+        prefill_only = limit is None
+        reason = self._miss_reason(full, 0 if prefill_only else limit)
+        _check_cancel(kwargs.get("cancel"))
+        if reason is not None:
+            self.reset()
+        # A miss discarded the previous recurrence before the model transaction.
+        previous = self.committed_ids
+        n = len(previous)
+        fed = ids[n:]
+        try:
+            if prefill_only:
+                result = self.model.prefill(fed, self.state, **kwargs)
+                self.committed_ids = full
+            else:
+                result = self.model.generate(fed, self.state, **kwargs)
+                if result["tokens"]:
+                    # The final emitted token has not been fed back yet.
+                    self.committed_ids = full + tuple(result["tokens"][:-1])
+        except BaseException:
+            if self._aligned(n):
+                self.committed_ids = previous
+            else:
+                self.reset()
+            raise
+        if not self._aligned(len(self.committed_ids)):
+            self.reset()
+            raise RuntimeError("Committed prefix and Qwen4 state lengths disagree")
+        count = len(fed) if prefill_only or result["tokens"] else 0
+        self.hits += int(reason is None)
+        self.misses += int(reason is not None)
+        self.reused_tokens += n
+        self.prefilled_tokens += count
+        if not prefill_only:
+            result.update(prefix_reused=reason is None, reused_tokens=n,
+                          prefilled_tokens=count, prefix_miss_reason=reason)
+        return result
+
+    def prefill(self, full_prompt_ids, *, prefill_chunk=128, cancel=None,
+                record_nodes=False, profile=False):
+        _check_chunk(prefill_chunk)
+        ids = _token_ids(full_prompt_ids).long()
+        if len(ids) > min(s.cfg.max_seq_len for s in self.state.qsa.values()):
+            raise ValueError("Prompt exceeds slot capacity")
+        return self._execute(ids, None, prefill_chunk=prefill_chunk, cancel=cancel,
+                             record_nodes=record_nodes, profile=profile)
+
+    def generate(self, full_prompt_ids, *, max_new_tokens=64, max_context=None,
+                 prefill_chunk=128, stop_token_ids=(248046, 248044), ignore_eos=False,
+                 cancel=None, on_token=None, profile=False, forced_tokens=None):
+        _check_chunk(prefill_chunk)
+        ids = _token_ids(full_prompt_ids).long()
+        if type(max_new_tokens) is not int or max_new_tokens < 0:
+            raise ValueError("Expected nonnegative max_new_tokens")
+        slot = min(s.cfg.max_seq_len for s in self.state.qsa.values())
+        if max_context is None:
+            max_context = slot
+        if type(max_context) is not int or len(ids) >= max_context:
+            raise ValueError("Prompt must be shorter than max_context")
+        remaining = min(slot, max_context) - len(ids)
+        if remaining <= 0:
+            raise ValueError("No context space after prompt")
+        limit = min(remaining, max_new_tokens)
+        if forced_tokens is not None:
+            forced_tokens = list(forced_tokens)
+            if forced_tokens:
+                forced_tokens = _token_ids(forced_tokens).tolist()
+            limit = min(limit, len(forced_tokens))
+        return self._execute(ids, limit, max_new_tokens=max_new_tokens, max_context=max_context,
+                             prefill_chunk=prefill_chunk, stop_token_ids=stop_token_ids,
+                             ignore_eos=ignore_eos, cancel=cancel, on_token=on_token,
+                             profile=profile, forced_tokens=forced_tokens)
+
+
 class Qwen4Q6Model(nn.Module):
     def __init__(self, store, bank, ple, qsa, expert_policy, fast_qsa):
         super().__init__()
@@ -192,6 +322,9 @@ class Qwen4Q6Model(nn.Module):
         if self.bank is None:
             raise RuntimeError("Qwen4 model is closed")
         self.bank.live()
+
+    def new_session(self, state=None):
+        return PrefixReuseSession(self, state)
 
     def new_state(self, device=None):
         self._check_open()
