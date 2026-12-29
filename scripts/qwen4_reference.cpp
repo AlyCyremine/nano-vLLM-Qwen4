@@ -83,13 +83,46 @@ static bool capture(ggml_tensor * t, bool ask, void * user) {
     return raw.good() && index.good();
 }
 
-static void process(llama_context * ctx, llama_batch_ext * batch, const Tokens & ids, int pos) {
+#ifdef Q7_REF
+#include <charconv>
+#include <sstream>
+static int number(const string & s, int minimum = 0) {
+    int value;
+    const auto end = s.data() + s.size();
+    const auto parsed = from_chars(s.data(), end, value);
+    require(parsed.ec == errc{} && parsed.ptr == end && s.front() != '-' && value >= minimum,
+            "invalid integer: " + s);
+    return value;
+}
+
+static Tokens read_prompt(const fs::path & file, int n_ctx, int max_new) {
+    ifstream input(file);
+    require(input.good(), "cannot open IDS_FILE");
+    Tokens ids;
+    string field;
+    while (getline(input, field, ',')) {
+        istringstream words(field);
+        string word;
+        require(bool(words >> word), "empty ID field");
+        do {
+            require(ids.size() < size_t(n_ctx - max_new), "prompt + MAX_NEW exceeds N_CTX");
+            ids.push_back(number(word));
+        } while (words >> word);
+        require(input.eof() || input.peek() != EOF, "trailing comma");
+    }
+    require(input.eof() && !input.bad() && !ids.empty(), "invalid or empty IDS_FILE");
+    return ids;
+}
+#endif
+
+static void process(llama_context * ctx, llama_batch_ext * batch, const Tokens & ids, int pos,
+                    bool output_logits = true) {
     llama_batch_ext_clear(batch);
     for (int i = 0; i < int(ids.size()); ++i) {
         int idx = llama_batch_ext_add_token(batch, 0, ids[i]);
         llama_pos p = pos+i;
         require(idx >= 0 && llama_batch_ext_set_pos(batch, idx, &p)
-                && llama_batch_ext_set_output_logits(batch, idx, i+1 == int(ids.size())), "batch");
+                && llama_batch_ext_set_output_logits(batch, idx, output_logits && i+1 == int(ids.size())), "batch");
     }
     require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, "llama_process failed");
     llama_synchronize(ctx);
@@ -108,6 +141,15 @@ static void generate(llama_context * ctx, llama_batch_ext * batch, const llama_v
     vector<int> ranking(n);
     iota(ranking.begin(), ranking.end(), 0);
     out << ",\"steps\":[";
+#ifdef Q7_REF
+    Tokens generated;
+    require(n >= 10, "vocabulary too small");
+    while (step.size() - pos > 128) {
+        process(ctx, batch, Tokens(step.begin()+pos, step.begin()+pos+128), pos, false);
+        pos += 128;
+    }
+    step.erase(step.begin(), step.begin()+pos);
+#endif
     for (int i = 0; i < limit; ++i) {
         tr.step = i;
         process(ctx, batch, step, pos);
@@ -125,6 +167,9 @@ static void generate(llama_context * ctx, llama_batch_ext * batch, const llama_v
         }
         out << "]}";
         int best = ranking[0];
+#ifdef Q7_REF
+        generated.push_back(best);
+#endif
         if (stops.count(best)) {
             stopped = true;
             break;
@@ -133,9 +178,24 @@ static void generate(llama_context * ctx, llama_batch_ext * batch, const llama_v
     }
     out << "],\"stop\":\"" << (stopped ? "eos" : "length")
         << "\",\"first_s\":" << first << ",\"total_s\":" << elapsed(start);
+#ifdef Q7_REF
+    out << ",\"tokens\":";
+    write_ids(out, generated);
+#endif
 }
 
 int main(int argc, char ** argv) try {
+#ifdef Q7_REF
+    require(argc >= 8, "q7_ref MODEL IDS_FILE NEW_OUT_DIR N_CTX MAX_NEW THREADS EOS_ID...");
+    const fs::path out = argv[3];
+    const int n_ctx = number(argv[4], 2), max_new = number(argv[5], 1), threads = number(argv[6], 1);
+    require(max_new < n_ctx, "MAX_NEW must be smaller than N_CTX");
+    const Tokens ids = read_prompt(argv[2], n_ctx, max_new);
+    require(!fs::exists(out), "existing output");
+    const string mode = "B";
+    constexpr bool only = false;
+    constexpr int layers = 40;
+#else
     require(argc > 6, "q1_ref MODEL INPUT_DIR NEW_OUT_DIR {vocab|trace|A|B|C|D|36} THREADS EOS_ID...");
     const fs::path in = argv[2], out = argv[3];
     const string mode = argv[4];
@@ -143,6 +203,7 @@ int main(int argc, char ** argv) try {
     require(modes.count(mode) && fs::create_directory(out), "invalid mode or existing output");
     const bool only = mode == "vocab";
     const int layers = (mode == "36" ? 36 : (mode == "A" || mode == "trace") ? 37 : 40);
+#endif
     ggml_backend_load_all();
     llama_backend_init();
     auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -171,18 +232,30 @@ int main(int argc, char ** argv) try {
         if (llama_vocab_is_eog(vocab, i)) eog.push_back(i);
     }
     set<int> stops;
+#ifdef Q7_REF
+    require(*max_element(ids.begin(), ids.end()) < llama_vocab_n_tokens(vocab), "ID outside vocabulary");
+    for (int i = 7; i < argc; ++i) {
+        auto id = number(argv[i]);
+#else
     for (int i = 6; i < argc; ++i) {
         auto id = stoi(argv[i]);
+#endif
         require(find(eog.begin(), eog.end(), id) != eog.end(), "stop ID absent from GGUF EOG");
         stops.insert(id);
     }
     Trace tr{out};
     auto cp = llama_context_default_params();
+#ifdef Q7_REF
+    cp.n_ctx = n_ctx;
+    cp.n_batch = 128;
+    cp.n_threads = cp.n_threads_batch = threads;
+#else
     cp.n_ctx = 1024;
     cp.n_batch = 1024;
+    cp.n_threads = cp.n_threads_batch = stoi(argv[5]);
+#endif
     cp.n_ubatch = 128;
     cp.n_seq_max = 1;
-    cp.n_threads = cp.n_threads_batch = stoi(argv[5]);
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     cp.moe_cache_size = (mode == "C" || mode == "D") ? (1ULL << 30) : 0;
     cp.moe_cache_cpu_share = mode == "D" ? 0.5f : 0.f;
@@ -194,8 +267,15 @@ int main(int argc, char ** argv) try {
     require(only || ctx, "init context");
     auto batch = only ? nullptr : llama_batch_ext_init(ctx);
     require(only || batch, "init batch");
+#ifdef Q7_REF
+    require(fs::create_directory(out), "cannot create NEW_OUT_DIR");
+#endif
     ofstream meta(out / "meta.json");
     meta << "{\"mode\":\"" << mode << "\",\"layers_cpu\":" << layers
+#ifdef Q7_REF
+         << ",\"n_ctx\":" << cp.n_ctx << ",\"n_batch\":" << cp.n_batch << ",\"n_ubatch\":" << cp.n_ubatch
+         << ",\"n_gpu_layers\":" << mp.n_gpu_layers << ",\"max_new\":" << max_new << ",\"prompt_len\":" << ids.size()
+#endif
          << ",\"threads\":" << cp.n_threads << ",\"load_s\":" << elapsed(start)
          << ",\"moe_cache_bytes\":" << cp.moe_cache_size << ",\"share\":" << cp.moe_cache_cpu_share
          << ",\"vocab\":" << llama_vocab_n_tokens(vocab) << ",\"eog\":";
@@ -206,6 +286,14 @@ int main(int argc, char ** argv) try {
     meta.close();
     ofstream results(out / "results.jsonl");
     results << setprecision(9);
+#ifdef Q7_REF
+    require(meta.good() && results.good(), "cannot write Q7 output");
+    results << "{\"prompt_len\":" << ids.size();
+    generate(ctx, batch, vocab, ids, stops, max_new, tr, results);
+    results << "}" << endl;
+    results.close();
+    require(results.good(), "write results");
+#else
     vector<string> labels{"zh","code","math","json","block","long"};
     if (mode == "trace") labels = {"zh"};
 #if defined(Q3_TRACE) && !defined(Q3_DECODE)
@@ -242,6 +330,7 @@ int main(int argc, char ** argv) try {
         require(results.good(), "write results");
         cout << mode << " " << name << " n=" << ids.size() << " tokenizer=" << (actual==ids) << endl;
     }
+#endif
     if (batch) llama_batch_ext_free(batch);
     if (ctx) llama_free(ctx);
     llama_model_free(model);

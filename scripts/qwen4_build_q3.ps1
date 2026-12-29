@@ -1,5 +1,6 @@
-param([switch]$Trace,[switch]$Decode,[switch]$Q5,[switch]$Q6)
+param([switch]$Trace,[switch]$Decode,[switch]$Q5,[switch]$Q6,[switch]$Q7Ref)
 $ErrorActionPreference = "Stop"
+if ($Q7Ref -and ($Q6 -or $Q5 -or $Decode -or $Trace)) { throw "Select -Q7Ref alone" }
 if ($Q6 -and ($Q5 -or $Decode -or $Trace)) { throw "Select -Q6 alone" }
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
 $runtime = "$repo/../runtime/b13735"
@@ -39,7 +40,9 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 }
 Push-Location "$rt/win"
 try {
-    $clArgs = if ($Q6) {
+    $clArgs = if ($Q7Ref) {
+        @('/nologo','/utf-8','/EHsc','/std:c++17','/O2','/MD','/DQ7_REF',"/I$rt/include","$repo/scripts/qwen4_reference.cpp",'/Fo:q7_ref.obj','/Fe:q7_ref.exe','/link','llama.lib','ggml.lib','ggml-base.lib')
+    } elseif ($Q6) {
         @('/nologo','/utf-8','/EHsc','/std:c++17','/O2','/MD','/LD',"/I$rt/include","$repo/csrc/q6_bridge.cpp",'/Fo:q6_bridge.obj','/Fe:q6_bridge.dll','/link','ggml.lib','ggml-base.lib')
     } elseif ($Q5) {
         @('/nologo','/utf-8','/EHsc','/std:c++17','/O2','/MD','/LD',"/I$rt/include","$repo/csrc/q3_bridge.cpp",'/Fo:q5_bridge.obj','/Fe:q5_bridge.dll','/link','ggml.lib','ggml-base.lib')
@@ -56,5 +59,5 @@ try {
     } else {
         & cl.exe @clArgs
     }
-    if ($LASTEXITCODE) { throw "Q3/Q5/Q6 build failed" }
+    if ($LASTEXITCODE) { throw "Q3/Q5/Q6/Q7 build failed" }
 } finally { Pop-Location }

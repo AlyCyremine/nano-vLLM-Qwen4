@@ -11,10 +11,16 @@ class MemoryPlan:
     length: int = 1024
     reserve: int = 1280 * MIB
 
+    @staticmethod
+    def validate_length(length, max_length):
+        if type(max_length) is not int or max_length < 1:
+            raise ValueError("max_length must be a positive integer")
+        if type(length) is not int or not 1 <= length <= max_length:
+            raise ValueError(f"Expected a single 1..{max_length} token sequence")
+
     @classmethod
-    def for_store(cls, store, length=1024, backend=None):
-        if type(length) is not int or not 1 <= length <= 1024:
-            raise ValueError("Q2 supports a single 1..1024 token sequence")
+    def for_store(cls, store, length=1024, backend=None, *, max_length: int = 1024):
+        cls.validate_length(length, max_length)
         # Offline estimate only. Runtime uses the backend's actual padding policy.
         tensors = (t for t in store.tensors.values() if placement(t.name) == "cuda")
         return cls(sum(backend.allocation(t) if backend else (t.size+65535)//65536*65536
