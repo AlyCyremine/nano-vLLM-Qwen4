@@ -52,6 +52,20 @@ def verify_file(f, expected):
         raise ValueError(f"Wrong file hash: {f.name}")
 
 
+def dequantize_q8_0(raw: bytes, width: int):
+    """Decode complete Q8_0 rows into an owned CPU FP32 tensor."""
+    import numpy as np
+    import torch
+
+    if type(width) is not int or width <= 0 or width % 32:
+        raise ValueError("Q8_0 width must be a positive multiple of 32")
+    if len(raw) % (width // 32 * 34):
+        raise ValueError("Incomplete Q8_0 row")
+    blocks = np.frombuffer(raw, dtype=[("scale", "<f2"), ("values", "i1", 32)])
+    values = blocks["values"] * blocks["scale"].astype(np.float32)[:, None]
+    return torch.from_numpy(values.reshape(len(raw) // (width // 32 * 34), width))
+
+
 class WeightStore:
     """Closed by the caller. Slices are owned copies, safe after unmapping."""
     def __init__(self, folder, *, rehash=True):
@@ -83,6 +97,8 @@ class WeightStore:
                     raise ValueError("Wrong split metadata")
                 if hashlib.sha256(header).hexdigest() != header_sha:
                     raise ValueError(f"Changed directory, missing tensor or wrong type: {name}")
+                if i == 0:
+                    self.meta = meta
                 for t in entries:
                     if t.name in self.tensors or (t.name == PLE) != (i == 1):
                         raise ValueError(f"Wrong shard or duplicate: {t.name}")
@@ -96,6 +112,38 @@ class WeightStore:
         except BaseException:
             self.close()
             raise
+
+    def ple_config(self):
+        from nanovllm.layers.ple import PLEConfig
+
+        meta = self.meta
+        prefix = "qwen4exp."
+        try:
+            layers = meta[prefix + "ple.layers"]
+            if layers != (1,) or type(layers[0]) is not int:
+                raise ValueError("Expected PLE at blk.1")
+            cfg = PLEConfig(
+                ngram_size=meta[prefix + "ple.ngram_size"],
+                heads_per_ngram=meta[prefix + "ple.heads_per_ngram"],
+                conv_kernel=meta[prefix + "ple.conv_kernel"],
+                eos_token_id=meta[prefix + "ple.eos_token_id"],
+                head_dim=meta[prefix + "embedding_length_per_layer_input"],
+                hc_count=meta[prefix + "hyper_connection.count"],
+                hidden_size=meta[prefix + "embedding_length"],
+                multipliers=meta[prefix + "ple.layer_multipliers"],
+                head_offsets=meta[prefix + "ple.head_offsets"],
+                head_vocab_sizes=meta[prefix + "ple.head_vocab_sizes"],
+                eps=meta[prefix + "attention.layer_norm_rms_epsilon"],
+            )
+        except KeyError as exc:
+            raise ValueError(f"Missing PLE metadata: {exc}") from exc
+        table = self.tensors[PLE]
+        if (table.dtype != "Q8_0" or len(table.dims) != 2 or table.dims[0] != cfg.head_dim
+                or any(o + n > table.dims[1] for o, n in zip(cfg.head_offsets, cfg.head_vocab_sizes))):
+            raise ValueError("PLE metadata disagrees with embedding table")
+        return cfg
+
+    ple_params = ple_config
 
     def describe(self):
         for t in self.tensors.values():

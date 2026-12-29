@@ -80,11 +80,17 @@ def parse(header, size, part):
             return string()
         if code == 9:
             sub, count = scalar("I"), scalar("Q")
-            if sub == 9 or count > len(header):
+            if sub == 9 or sub >= len(formats) or count > len(header):
                 raise ValueError("Unsupported GGUF array")
-            for _ in range(count):
-                value(sub)
-            return None
+            if sub == 8:
+                for _ in range(count):
+                    take(scalar("Q"))
+                return None
+            fmt = formats[sub]
+            data = take(count * struct.calcsize("<" + fmt))
+            if count > 64:
+                return None
+            return struct.unpack(f"<{count}{fmt}", data)
         if code >= len(formats):
             raise ValueError("Unsupported metadata type")
         return scalar(formats[code])
