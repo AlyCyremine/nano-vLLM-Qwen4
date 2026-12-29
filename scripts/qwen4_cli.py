@@ -16,7 +16,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 from nanovllm.qwen4_config import Qwen4Spec
 from nanovllm.weights.tokenizer import Qwen4Tokenizer, render_chat
 
-Q7_MAX_LEN = 8192
+Q7_MAX_LEN = 32768
 VOCAB_SIZE = 248320
 BRIDGE_SHA256 = {
     "q3_bridge.dll": "9e9e7183b370afdc1592932212a5cd074c40c6322d19b788a3960772a852ca68",
@@ -182,13 +182,14 @@ def load_model(stack, store, spec, args, *, max_len=1024, threads=8):
                                                 plan_q6_memory)
         max_allowed = max_allowed_length(args)
         policy = dict(length=max_len, expert_policy=args.expert_policy, cache_mib=args.cache_mib,
-                      max_length=max_allowed, prefill_chunk=args.prefill_chunk, compact_state=True)
+                      max_length=max_allowed, prefill_chunk=args.prefill_chunk, compact_state=True,
+                      chunked_attn=True)
         # Match the benchmark's pre-arena check, then verify actual backend padding below.
         initial = memory()
         if max_len <= 1024:
             # Keep the frozen Q6 benchmark's admission floor for existing slots.
             plan_q6_memory(store, None, initial, length=max_len,
-                           expert_policy=args.expert_policy, cache_mib=args.cache_mib)
+                           expert_policy=args.expert_policy, cache_mib=args.cache_mib, chunked_attn=True)
         else:
             plan_q6_memory(store, None, initial, **policy)
     else:
@@ -207,7 +208,7 @@ def load_model(stack, store, spec, args, *, max_len=1024, threads=8):
                 scratch_bytes=budget["expert_scratch"]))
         options.update(expert_policy=args.expert_policy, cache_mib=args.cache_mib,
                        gpu_expert_backend=expert_gpu, fast_qsa=not args.no_fast_qsa)
-        options.update(compact_index_raw=True, sparse_decode=True)
+        options.update(compact_index_raw=True, sparse_decode=True, chunked_attn=True)
         resident = stack.enter_context(Resident(store, gpu, mem, length=max_len,
                                                 max_length=max_allowed, check_memory=False))
     else:

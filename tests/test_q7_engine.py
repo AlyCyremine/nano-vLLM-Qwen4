@@ -25,10 +25,10 @@ MODEL = os.getenv("Q4_MODEL_DIR")
 
 class LengthTests(unittest.TestCase):
     def test_policy_matrix(self):
-        self.assertEqual(cli.Q7_MAX_LEN, 8192)
-        for mode, policy, cap in (("q5", "static-b", 1024), ("q6", "static-b", 8192),
+        self.assertEqual(cli.Q7_MAX_LEN, 32768)
+        for mode, policy, cap in (("q5", "static-b", 1024), ("q6", "static-b", 32768),
                                   ("q6", "static-gpu-layers", 1024), ("q6", "dynamic-cache", 1024)):
-            for n in (1, 2, 1024, 1025, 2048, 8191, 8192, 8193):
+            for n in (1, 2, 1024, 1025, 2048, 8191, 8192, 8193, 16384, 32768, 32769):
                 args = cli.build_parser().parse_args([
                     "--engine-mode", mode, "--expert-policy", policy, "--max-len", str(n),
                     "--cache-mib", "0" if policy == "static-b" else "64", "--ids", "1"])
@@ -218,7 +218,7 @@ class TrialTests(unittest.TestCase):
             out = Path(tmp) / "measure"
             argv = ["--model", tmp, "--dll-dir", tmp, "--out", str(out)]
             for bad in ("--stage boundary --max-len 4127", "--stage needle --max-len 2303",
-                        "--stage perf --max-len 1023", "--max-len 8193", "--duration-s nan",
+                        "--stage perf --max-len 1023", "--max-len 32769", "--duration-s nan",
                         "--duration-s -1", "--threads 65", "--prefill-chunk 257", "--repeats 0",
                         "--binary q5_bridge.dll"):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -335,12 +335,12 @@ class NativeTests(unittest.TestCase):
                 self.assertEqual(plan.call_count, 2)
                 self.assertEqual([c.args[1] for c in plan.call_args_list], [None, gpu])
                 for call in plan.call_args_list:
-                    self.assertEqual(call.kwargs, dict(length=8192, max_length=8192,
-                                                       prefill_chunk=96, compact_state=True,
+                    self.assertEqual(call.kwargs, dict(length=8192, max_length=32768,
+                                                       prefill_chunk=96, compact_state=True, chunked_attn=True,
                                                        expert_policy="static-b", cache_mib=0))
                 resident.assert_called_once()
                 self.assertEqual(resident.call_args.kwargs,
-                                 dict(length=8192, max_length=8192, check_memory=False))
+                                 dict(length=8192, max_length=32768, check_memory=False))
                 self.assertEqual(cli.runtime_metadata(args)["max_len"], 8192)
                 self.assertIs(model.sparse_decode, True)
                 self.exercise_slot(model, tok)

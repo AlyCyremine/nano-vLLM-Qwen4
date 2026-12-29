@@ -71,7 +71,8 @@ class BudgetTests(unittest.TestCase):
                 (8192, 256, False, "dynamic-cache", 1),
                 (32768, 128, True, "static-gpu-layers", 2048)):
             opts = dict(length=length, max_length=32768, prefill_chunk=chunk,
-                        compact_state=compact, expert_policy=policy, cache_mib=cache)
+                        compact_state=compact, expert_policy=policy, cache_mib=cache,
+                        chunked_attn=False)
             copies = 1 if compact else 2
             expected = dict(bank_weights=1024+896, dense_weights=512,
                             gdn=120*M, gdn_conv=5898240, ple_conv=589824,

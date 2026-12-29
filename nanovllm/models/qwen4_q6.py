@@ -92,6 +92,7 @@ class Qwen4Q6Model(nn.Module):
         self.qsa = qsa
         self.fast_qsa = fast_qsa
         self.sparse_decode = True
+        self.chunked_attn = True
         self._expert_policy = expert_policy
         self.experts = {}
         self._handles = ExitStack()
@@ -119,7 +120,8 @@ class Qwen4Q6Model(nn.Module):
     def from_resident(cls, store, resident, cpu_backend, spec, *, max_seq_len=1024,
                       kv_dtype=torch.float16, expert_policy="static-b", cache_mib=0,
                       gpu_expert_backend=None, fast_qsa=True,
-                      compact_index_raw: bool = True, sparse_decode: bool = True):
+                      compact_index_raw: bool = True, sparse_decode: bool = True,
+                      chunked_attn: bool = True):
         if not isinstance(resident, Q6Resident) or resident.bank.store is not store:
             raise ValueError("Expected a Q6Resident for this store")
         if spec != _TOPOLOGY or spec.ple_indices != (1,):
@@ -128,7 +130,7 @@ class Qwen4Q6Model(nn.Module):
             raise ValueError("Expected a CPU Q6Backend")
         if type(fast_qsa) is not bool:
             raise ValueError("Expected a boolean fast_qsa")
-        if type(sparse_decode) is not bool or type(compact_index_raw) is not bool:
+        if any(type(flag) is not bool for flag in (sparse_decode, compact_index_raw, chunked_attn)):
             raise ValueError("Expected boolean QSA options")
         if (expert_policy in ("static-gpu-layers", "dynamic-cache")
                 and (not isinstance(gpu_expert_backend, Q6Backend) or not gpu_expert_backend.gpu
@@ -156,6 +158,7 @@ class Qwen4Q6Model(nn.Module):
                                         rope_cache=rope_cache) for i in _QSA}
         model = cls(store, resident.bank, ple, qsa, expert_policy, fast_qsa)
         model.sparse_decode = sparse_decode
+        model.chunked_attn = chunked_attn
         with ExitStack() as handles:
             for i in range(40):
                 backend = gpu_expert_backend if i in budgets else cpu_backend
@@ -288,7 +291,8 @@ class Qwen4Q6Model(nn.Module):
                 else:
                     x, inject = measure("qsa_hc_ms", bank.hc_mix, i, hidden, "attn")
                     y = measure("qsa_attn_ms", self.qsa[i].forward, x, work.qsa[i],
-                                fast_path=self.fast_qsa, sparse_decode=self.sparse_decode)
+                                fast_path=self.fast_qsa, sparse_decode=self.sparse_decode,
+                                chunked_attn=self.chunked_attn)
                     hidden, stats = measure("qsa_post_moe_ms", bank.qsa_post_moe_layer, i,
                                             experts, hidden, y, inject, cancel=None)
                 _check_cancel(cancel)

@@ -282,22 +282,66 @@ class Qwen4QSA:
         tail = torch.arange(end - end % ratio, end, device=query.device)
         return torch.cat((tokens, tail))
 
-    def _select(self, query, pooled, positions, end):
-        ratio = self.cfg.compress_ratio
+    def _pick(self, query, pooled, positions):
         scores, top = self._rank(query, pooled, positions)
         picked = torch.zeros_like(scores, dtype=torch.bool)
         picked.scatter_(1, top, scores.gather(1, top).isfinite())
-        selected = picked.repeat_interleave(ratio, dim=1)
-        selected = F.pad(selected, (0, end - selected.size(1)))
-        cells = torch.arange(end, device=query.device)
+        return scores, top, picked
+
+    def _visible(self, picked, positions, begin, end):
+        ratio = self.cfg.compress_ratio
+        cells = torch.arange(begin, end, device=positions.device)
         tail_start = ((positions + 1) // ratio * ratio)[:, None]
-        selected |= (cells >= tail_start) & (cells <= positions[:, None])
+        visible = (cells >= tail_start) & (cells <= positions[:, None])
+        groups = picked[:, begin // ratio:end // ratio]
+        visible[:, :groups.size(1) * ratio] |= groups.repeat_interleave(ratio, dim=1)
+        return visible
+
+    def _select(self, query, pooled, positions, end):
+        scores, top, picked = self._pick(query, pooled, positions)
+        selected = self._visible(picked, positions, 0, end)
         mask = scores.new_full((len(query), end), -torch.inf)
         return scores, top, mask.masked_fill_(selected, 0.0)
 
+    def _chunked_attention(self, q, state, picked, positions, end):
+        cfg = self.cfg
+        # Keep whole groups for custom ratios too (512 rows for Qwen4).
+        k_block = max(512 // cfg.compress_ratio, 1) * cfg.compress_ratio
+        grouped = q.transpose(0, 1).reshape(cfg.num_kv_heads, -1, len(q), cfg.head_dim)
+        # Fold query heads into rows so matmul never expands KV across heads.
+        queries = grouped.flatten(1, 2)
+        scale = 1 / math.sqrt(cfg.head_dim)
+        m = q.new_full((*grouped.shape[:-1], 1), -torch.inf)
+        z = torch.zeros_like(m)
+        u = torch.zeros_like(grouped, memory_format=torch.contiguous_format)
+        for begin in range(0, end, k_block):
+            stop = min(begin + k_block, end)
+            visible = self._visible(picked, positions, begin, stop)
+            if not visible.any():
+                continue
+            keys = state.k_cache[begin:stop].float().transpose(0, 1)
+            values = state.v_cache[begin:stop].float().transpose(0, 1)
+            weights = torch.bmm(queries, keys.transpose(1, 2)).mul_(scale)
+            weights = weights.view(*grouped.shape[:-1], stop - begin)
+            weights.masked_fill_(~visible, -torch.inf)
+            block_max = weights.max(dim=-1, keepdim=True).values
+            m_new = torch.maximum(m, block_max)
+            # Before the first visible key, subtract zero to avoid -inf - (-inf).
+            # An empty block after a valid one must preserve that row (alpha=1).
+            shift = torch.where(m_new.isfinite(), m_new, 0.0)
+            alpha = (m - shift).exp()
+            weights.sub_(shift).exp_()
+            u.mul_(alpha).flatten(1, 2).baddbmm_(weights.flatten(1, 2), values)
+            z.mul_(alpha).add_(weights.sum(dim=-1, keepdim=True))
+            m = m_new
+            del weights, keys, values
+        if not (z > 0).all():
+            raise RuntimeError("Invalid online softmax denominator")
+        return u.div_(z).reshape(cfg.num_heads, len(q), cfg.head_dim).transpose(0, 1)
+
     @torch.no_grad()
     def forward(self, x, state: QSAState, *, positions=None, return_intermediates=False,
-                fast_path: bool = False, sparse_decode: bool = True):
+                fast_path: bool = False, sparse_decode: bool = True, chunked_attn: bool = True):
         """Append a contiguous chunk and optionally return (output, trace)."""
         cfg = self.cfg
         if state.cfg != cfg or x.device != state.k_cache.device or x.device != self._inv_freq.device:
@@ -313,6 +357,7 @@ class Qwen4QSA:
         use_fast = fast_path and not return_intermediates and end <= cfg.indexer_top_k
         use_sparse = (not use_fast and not return_intermediates and sparse_decode
                       and len(x) == 1 and end > cfg.indexer_top_k)
+        use_chunked = not use_fast and not return_intermediates and chunked_attn and len(x) > 1
         if not use_fast and start > 0 and not state._index_valid:
             raise ValueError("Cannot switch from fast_path to indexed QSA without resetting state")
         pos = slice(start, end)
@@ -338,6 +383,8 @@ class Qwen4QSA:
                 index_q = self._norm_rope(index_q, self.index_q_norm, pos)
                 if use_sparse:
                     selected = self._decode_indices(index_q, pooled, pos, end)
+                elif use_chunked:
+                    _, _, picked = self._pick(index_q, pooled, pos)
                 else:
                     scores, top, mask = self._select(index_q, pooled, pos, end)
 
@@ -349,10 +396,13 @@ class Qwen4QSA:
             k = self._project(self.proj_k, x, kv_width).reshape(shape)
             k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
             v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
-            if use_fast or use_sparse:
+            if use_fast or use_sparse or use_chunked:
                 # Only the inactive suffix is writable until the output projection succeeds.
                 state.k_cache[start:end].copy_(k)
                 state.v_cache[start:end].copy_(v)
+            if use_chunked:
+                attended = self._chunked_attention(q, state, picked, pos, end)
+            elif use_fast or use_sparse:
                 rows = selected if use_sparse else slice(end)
                 keys = state.k_cache[rows].float().transpose(0, 1)
                 values = state.v_cache[rows].float().transpose(0, 1)
@@ -377,7 +427,7 @@ class Qwen4QSA:
             gated = (attended * gate.float().sigmoid()).flatten(1).contiguous()
             out = self._project(self.proj_o, gated, cfg.hidden_size)
 
-        if not (use_fast or use_sparse):
+        if not (use_fast or use_sparse or use_chunked):
             state.k_cache[start:end].copy_(k)
             state.v_cache[start:end].copy_(v)
         if update_index:

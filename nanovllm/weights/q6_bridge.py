@@ -387,10 +387,12 @@ def _bank_bytes(t, gpu):
 
 
 def plan_q6_memory(store, gpu, mem, *, length=1024, expert_policy="static-b", cache_mib=0,
-                   max_length=1024, prefill_chunk=128, compact_state=False):
+                   max_length=1024, prefill_chunk=128, compact_state=False, chunked_attn: bool = True):
     """Budget Q6 state clones and per-layer RoPE unless compact Q7 is requested."""
     if type(prefill_chunk) is not int or not 1 <= prefill_chunk <= 256:
         raise ValueError("Expected prefill_chunk in 1..256")
+    if type(chunked_attn) is not bool:
+        raise ValueError("Expected boolean chunked_attn")
     if type(compact_state) is not bool:
         raise ValueError("Expected boolean compact_state")
     use_gpu = expert_policy in ("static-gpu-layers", "dynamic-cache")
@@ -420,7 +422,7 @@ def plan_q6_memory(store, gpu, mem, *, length=1024, expert_policy="static-b", ca
         copies = 1 if compact_state else 2
         pools = plan.pools()
         attn = (2 * length * 512 * 4 + 2 * 16 * prefill_chunk * length * 4
-                if length > 2048 else 0)
+                if length > 2048 and not (compact_state and chunked_attn) else 0)
         breakdown = dict(
             bank_weights=bank, dense_weights=dense,
             gdn=2 * pools["gdn"], gdn_conv=2 * pools["gdn_conv"],
