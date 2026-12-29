@@ -52,6 +52,7 @@ struct Handoff {
 struct Arena {
     Session *s;
     Buffer scratch;
+    std::vector<float> expert_input, expert_output;
     Handoff handoff;
     ggml_threadpool_t pool = nullptr;
     using Attach = void (*)(ggml_backend_t, ggml_threadpool_t);
@@ -157,7 +158,6 @@ struct Experts {
     Spec src[3]{};
     int tags[256]{}, ages[256]{}, clock = 0;
     std::map<std::pair<int,int>, std::unique_ptr<Plan>> plans;
-    std::vector<float> input, output;
     Experts(Arena *arena, const Spec *spec, size_t budget): a(arena) {
         size_t stride = 0;
         for (int i=0; i<3; ++i) {
@@ -184,8 +184,8 @@ struct Experts {
             storage.allocate(a->s->backend);
             need(!retain || ggml_backend_buffer_get_size(storage.buf) <= budget, "cache alignment exceeds capacity");
         }
-        input.resize(128*2048);
-        output.resize(128*8*2048);
+        if (a->expert_output.empty()) a->expert_output.resize(128*8*2048);
+        if (a->s->gpu && a->expert_input.empty()) a->expert_input.resize(128*2048);
         reset();
     }
     void reset() {
@@ -218,7 +218,7 @@ struct Experts {
         p.compute();
         st.compute_ms += ms(start);
         start = Clock::now();
-        ggml_backend_tensor_get(p.out,output.data(),0,ggml_nbytes(p.out));
+        ggml_backend_tensor_get(p.out,a->expert_output.data(),0,ggml_nbytes(p.out));
         st.io_ms += ms(start);
         ++st.calls;
     }
@@ -254,7 +254,7 @@ struct Experts {
         std::fill_n(y,n*2048,0.f);
         auto add = [&](int j, int row) {
             auto dst = y + (j/8)*2048;
-            auto value = output.data()+row*2048;
+            auto value = a->expert_output.data()+row*2048;
             for(int k=0;k<2048;++k) dst[k] += weights[j]*value[k];
         };
         if (!retain) reset();
@@ -280,7 +280,7 @@ struct Experts {
             int local[128], dest[128], count=0, unique=0;
             auto flush = [&] {
                 if (count) {
-                    execute(input.data(),local,count,1,st);
+                    execute(a->expert_input.data(),local,count,1,st);
                     for(int r=0;r<count;++r) add(dest[r],r);
                 }
                 count=unique=0;
@@ -293,7 +293,7 @@ struct Experts {
                 for (int j:groups[id]) {
                     local[count]=slot;
                     dest[count]=j;
-                    std::memcpy(input.data()+count*2048,x+(j/8)*2048,2048*sizeof(float));
+                    std::memcpy(a->expert_input.data()+count*2048,x+(j/8)*2048,2048*sizeof(float));
                     ++count;
                 }
             }

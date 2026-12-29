@@ -47,7 +47,12 @@ def spec(t, array):
 class GroupedBackend(Backend):
     binary = "q3_bridge.dll"
 
-    def __init__(self, folder, device, threads=8):
+    def __init__(self, folder, device, threads=8, *, binary=None):
+        if binary is not None:
+            if (not isinstance(binary, str) or not binary or binary != binary.strip()
+                    or binary in (".", "..") or any(c in binary for c in "/\\:\0")):
+                raise ValueError("Expected a single DLL filename")
+            self.binary = binary
         super().__init__(folder, device, threads)
         self.arena = P()
         self.children = set()
