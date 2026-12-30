@@ -29,8 +29,15 @@
 <DeploymentRoot>/
 ├── .venvs/q2-win/Scripts/python.exe                 # 固定 Windows Python 3.11.0 虚拟环境
 ├── models/Qwen4-35B-A3B/
-│   ├── GSQ-RCO-IQ3_XXS-Q8_0/                        # 锁定分片 GGUF 权重
-│   └── hf-metadata/                                 # config.json 与 tokenizer 元数据
+│   ├── GSQ-RCO-IQ3_XXS-Q8_0/                        # 锁定分片 GGUF 权重（必需资产）
+│   │   ├── Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+│   │   ├── Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+│   │   └── verified.json
+│   └── hf-metadata/                                 # 模型配置与分词器元数据（必需资产）
+│       ├── config.json
+│       ├── generation_config.json
+│       ├── tokenizer-compat/tokenizer.json          # 或同级 tokenizer.json
+│       └── metadata-lock.json
 ├── runtime/b13735/win/                              # GGML/CUDA 运行时与固定桥接二进制
 ├── runs/                                            # 自动化验收与压测运行产物目录
 └── <repo>/                                          # 本仓库工作副本（或 git worktree）
@@ -110,11 +117,12 @@ Get-FileHash ..\runtime\b13735\win\q3_bridge.dll, ..\runtime\b13735\win\q5_bridg
    - **HTTP 路由**：
      - `GET /health`：返回服务状态（`ok` / `shutting_down`）、单槽占用（`busy`）、队列深度（`queue_depth` / `max_queue`）、运行时元信息（`engine_mode`、`dll_sha256`、`max_len`、`git_commit`、`python`/`torch`/`cuda`）及前缀复用统计（`prefix_session`）。
      - `GET /v1/models`：返回模型列表，固定模型 ID 为 `qwen4-35b-a3b`。
-     - `POST /v1/chat/completions`：OpenAI 兼容接口，支持非流式与 SSE 流式（`stream: true`）；要求 `temperature: 0`（确定性 greedy）、`n: 1`；支持 `max_tokens`（默认 `256`）、`timeout_s`（上限为 `--request-timeout`，默认 `300` 秒）、`enable_thinking` 与 `ignore_eos`。
+     - `POST /v1/chat/completions`：OpenAI 兼容接口，支持非流式与 SSE 流式（`stream: true`）；要求 `temperature: 0`（确定性 greedy）、`n: 1`；支持 `max_tokens` 与 `max_completion_tokens` 别名（默认 `256`，同时传入须一致）、`timeout_s`（上限为 `--request-timeout`，默认 `300` 秒）、`enable_thinking` 与 `ignore_eos`；白名单之外的未知或未实现参数（如 `enable_mtp`、`top_p`、`tools`）一律显式返回 `HTTP 400`。
+     - **思考模式与前缀复用**：保留思考模式（`enable_thinking: true`），输出按 `</think>`（token `248069`）自动分离 `reasoning_content` 与 `content`；启用 `--reuse-prefix` 时，多轮请求在历史 `assistant` 消息中回传 `reasoning_content` + `content` 可命中前缀复用（未回传 `reasoning_content` 时自动闭合 `<think></think>`）。
    - **单槽并发与恢复机制**：
      - 同时只执行 1 个请求，最多允许 `--max-queue` 个请求排队，超出立即返回 `429 Too Many Requests`；
-     - 超过单请求超时返回 `504 Gateway Timeout` 并中断生成；
-     - 客户端中途断开时主动取消生成并回滚单槽状态（日志记 `499` / `client_disconnected`），槽位恢复空闲后可继续服务；
+     - **超时状态码区分**：非流式请求或流式首块发出前发生超时，返回 `HTTP 504`（`timeout_error`）并中断生成；SSE 已开始输出后发生超时，保持 `HTTP 200`，通过流内 `timeout_error` 事件终止并释放槽位；
+     - 客户端中途断开时主动取消生成并回滚单槽状态（日志记 `request_id` 与 `499` / `client_disconnected`），槽位恢复空闲后可继续服务；
      - 启用 `--reuse-prefix` 后，多轮对话在历史前缀一致时自动复用 KV/状态，显著降低续问 TTFT。
    - **优雅停机**：按 `Ctrl+C`（`SIGINT`）或向进程组发送 `CTRL_BREAK_EVENT`（`SIGBREAK` / `SIGTERM`），服务会拒绝新请求、中断在途推理、等待处理线程收尾并释放显存/DLL 资源，正常退出码为 `0`。
 
@@ -148,6 +156,8 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/chat/completions -C
 powershell -ExecutionPolicy Bypass -File scripts/qwen4_q2_trials.ps1 -Run q8_verify_01 -Task q8
 ```
 
+`-Task q8` 验收器通过 Windows Job Object（`KILL_ON_JOB_CLOSE`）与 `taskkill /T /F` 保证异常或熔断退出时不残留推理进程；客户端断连验收强制校验诊断日志中的 `request_id` 与 `499` / `client_disconnected` 记录。
+
 如需直接调用验收脚本（例如在自定义路径下单独验证，或加 `--skip-q5` 跳过第 3 段 Q5 回退验证）：
 
 ```powershell
@@ -169,14 +179,15 @@ powershell -ExecutionPolicy Bypass -File scripts/qwen4_q2_trials.ps1 -Run q8_ver
 | Q6 静态 B · 16K | **推荐日常** | `13.25 tok/s` | `631.9 ms` | `172.06×` | `5,807 MiB` | 冷热逐 token 一致 |
 | Q6 静态 B · 32K | 已验证极限 | `11.88 tok/s` | `949.4 ms` | `264.61×` | `6,382 MiB` | 冷热逐 token 一致 |
 
-### 3.2 Q8 本机服务三段实机验收（提交 `168bae1`）
+### 3.2 Q8 本机服务三段实机验收（提交 `c66db05`）
 
-- **整体验收指标**：总耗时 `60.44 s`，峰值显存 `4,810 MiB`（空闲 `3,090 MiB`），GPU 最高温度 `47°C`。
+- **整体验收指标（`accepted_1230_q8_deliver_v3`）**：总耗时 `54.95 s`，峰值显存 `4,771 MiB`（空闲 `3,129 MiB`），GPU 最高温度 `48°C`。
+- **专项单元测试**：Q8 新增专项单测共 `31` 项全部通过（`test_q8_serve.py` `22` 项 + `test_q8_deliver.py` `9` 项）。
 - **三段启动与验证覆盖**：
-  1. **Boot 1 — Q6 `8192` 冷启动（`8.66 s`）**：通过 `/health`、`/v1/models`、非流式质量题、SSE 流式多轮前缀复用、400 非法请求拦截（超长 / 非零 temperature / 多模态标记）、客户端断连回滚、504 超时恢复、单槽排队 + 429 快速拒绝，以及优雅停机（`returncode=0`）。
-  2. **Boot 2 — Q6 `8192` 离线重启（`9.11 s`）**：运行时配置与 DLL SHA-256 与 Boot 1 **100% 一致**，再次通过质量与 SSE 多轮前缀复用验证并优雅停机（`returncode=0`）。
-  3. **Boot 3 — Q5 `1024` 一级回退（`8.56 s`）**：通过回退链路启动、`/health`、质量题与优雅停机（`returncode=0`）。
-- **隐私审计**：三段共 `25` 条诊断日志全部通过严格白名单与敏感词检查，**零隐私泄露**。
+  1. **Boot 1 — Q6 `8192` 冷启动**：通过 `/health`、`/v1/models`、非流式质量题、思考模式（`enable_thinking: true`）`reasoning_content` / `content` 分离与 SSE 流式多轮前缀复用、`max_completion_tokens` 与 400 非法/白名单外参数拦截（超长 / 非零 temperature / 多模态标记 / 未知参数）、客户端断连回滚（强制校验 `request_id` + `499` / `client_disconnected` 日志）、超时恢复（首块前 `HTTP 504` / 流内 `timeout_error` 事件）、单槽排队 + 429 快速拒绝，以及优雅停机（`returncode=0`）。
+  2. **Boot 2 — Q6 `8192` 离线重启**：运行时配置与 DLL SHA-256 与 Boot 1 **100% 一致**，再次通过质量与 SSE 多轮前缀复用验证并优雅停机（`returncode=0`）。
+  3. **Boot 3 — Q5 `1024` 一级回退**：通过回退链路启动、`/health`、质量题与优雅停机（`returncode=0`）。
+- **进程清理与隐私审计**：Windows Job Object（`KILL_ON_JOB_CLOSE`）+ `taskkill /T /F` 保障熔断无残留推理进程；诊断日志全部通过严格白名单与敏感词检查，**零隐私泄露**。
 
 ---
 
@@ -219,7 +230,7 @@ powershell -ExecutionPolicy Bypass -File scripts/qwen4_q2_trials.ps1 -Run q8_ver
 | 启动报 `MemoryError`（`CUDA` / `RAM` / `commit` 不足）或 `Insufficient headroom` | 显存/内存准入检查未通过（存在残留 GPU 进程、浏览器/IDE 占用显存，或 `--max-len` 过高） | 关闭其他占显存程序并确认无残留 `python.exe` / `llama-server.exe`；用 `nvidia-smi` 核对可用显存；必要时按级别 1 降低 `--max-len` 至 `8192` 或 `1024` |
 | 启动报 `Bridge SHA-256 mismatch` | `../runtime/b13735/win/` 下的 DLL 与锁定哈希不一致（被覆盖或本地重编译） | 优先恢复锁定版本 DLL 并用 `Get-FileHash` 核对第 1.3 节哈希；**仅在明确使用本地自编译桥接时**，显式附加 `--allow-unverified-binary` |
 | HTTP 返回 `429`（`Server busy (single-slot queue full)`） | 单槽正在推理且等待队列已满（默认 `--max-queue 0` 不排队） | 串行发送请求，或按需调大 `--max-queue`（如 `--max-queue 1`），客户端配合退避重试 |
-| HTTP 返回 `504`（`Request timed out`） | 长上下文冷预填充或超长输出超过 `--request-timeout` 或请求内 `timeout_s` | 增大 `--request-timeout` / `timeout_s`，减少 `max_tokens`，或开启 `--reuse-prefix` 加速多轮续问 |
+| HTTP 返回 `504`（`timeout_error`）或 SSE 流内返回 `timeout_error` 事件 | 非流式或流式首块发出前超时返回 `HTTP 504`（`timeout_error`）；SSE 已开始输出后超时保持 `HTTP 200` 并在流内发 `timeout_error` 事件终止并释放槽位 | 增大 `--request-timeout` / `timeout_s`，减少 `max_tokens` / `max_completion_tokens`，或开启 `--reuse-prefix` 加速多轮续问 |
 | 启动报 `Non-loopback binding requires --allow-non-loopback` | 传入非本机回环 `--host` 被默认安全策略拦截 | 本机使用保持 `--host 127.0.0.1`；确需局域网暴露时须自行评估鉴权与防火墙风险后再显式加 `--allow-non-loopback` |
 
 ---
@@ -232,6 +243,6 @@ powershell -ExecutionPolicy Bypass -File scripts/qwen4_q2_trials.ps1 -Run q8_ver
 | **WSL2 整模推理** | **未通过** | WSL2 环境下整模运行未通过；WSL 仅用于 Q0/Q1 CPU 回归，不作为交付运行环境 |
 | **并发多槽（Multi-slot / Continuous Batching）** | **未实现 / 未测试** | 当前严格单槽架构，超出队列直接 429 |
 | **任意前缀截断复用** | **未实现 / 未测试** | 仅支持单槽连续多轮前缀严格匹配复用，不支持任意中途截断重排复用 |
-| **MTP 投机解码（`--enable-mtp`）** | **未实现 / 未测试** | CLI 显式拒绝 `--enable-mtp` |
+| **MTP 投机解码（`--enable-mtp`）** | **未实现 / 未测试** | CLI 显式拒绝 `--enable-mtp`；HTTP 服务对 `enable_mtp`、`top_p`、`tools` 等白名单外未知/未实现参数一律显式返回 `400` |
 | **非 Greedy 采样（`temperature != 0` / `n != 1`）** | **未实现 / 未测试** | 服务与 CLI 仅支持确定性 greedy 解码（`temperature=0`、`n=1`） |
 | **视觉 / 音频多模态（`--image` / `--video` / 媒体 token）** | **未实现 / 未测试** | CLI 与 HTTP 服务均会显式拦截并报错（400） |
