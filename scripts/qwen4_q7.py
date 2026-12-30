@@ -275,7 +275,7 @@ class Trial:
     def stability(self, duration):
         short = {name: self.tok.encode(self.tok.render_chat(question)) for name, question in (
             ("math", "Compute 17 * 19. Output only the number."),
-            ("block", "The access code in this block is LUNA-27. Output only the access code."))}
+            ("block", "请记住代号 LUNA-27。\n" + "蓝色 红色 绿色。\n" * 16 + "只输出最开始的代号。"))}
         long = prompt(self.tok, self.capacity - 64)
         rows = self.group["requests"]
         samples = self.group["samples"] = []
