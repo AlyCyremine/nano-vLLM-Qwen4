@@ -1,6 +1,8 @@
 """Single-sequence Qwen4 inference with fused Q6 GDN and MoE layers."""
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from inspect import Parameter, signature
+from pathlib import Path
 from time import perf_counter
 
 import torch
@@ -274,6 +276,8 @@ class Qwen4Q6Model(nn.Module):
         self.ple = ple
         self.qsa = qsa
         self.fast_qsa = fast_qsa
+        self.fused_finite_argmax = False
+        self._q9_ops = None
         self.qsa_cuda_graph = True
         self.qsa_cuda_graph_full = False
         self._cuda_graph_pool = self._cuda_graph_stream = None
@@ -289,6 +293,29 @@ class Qwen4Q6Model(nn.Module):
         self._gpu_layers = ()
         self._gpu_expert_bytes = 0
         self._expert_slots = {}
+
+    @property
+    def fused_finite_argmax(self):
+        return self._fused_finite_argmax
+
+    @fused_finite_argmax.setter
+    def fused_finite_argmax(self, value):
+        if type(value) is not bool:
+            raise ValueError("Expected boolean fused_finite_argmax")
+        self._fused_finite_argmax = value
+
+    def _token_selector(self):
+        if self._q9_ops is None:
+            from nanovllm.weights.q9_ops import load_q9_ops
+            path = getattr(self.bank, "dll_path", None) or self.bank.backend.lib._name
+            self._q9_ops = load_q9_ops(dll_dir=Path(path).parent)
+        n = self.bank.ts["output.weight"].dims[1]
+        device = self.bank.backend.device
+        size = self._q9_ops.workspace_bytes(n)
+        return partial(self._q9_ops.finite_argmax_token,
+                       workspace=torch.empty(size, dtype=torch.uint8, device=device),
+                       out_dev=torch.empty(2, dtype=torch.int64, device=device),
+                       out_cpu=torch.empty(2, dtype=torch.int64, device="cpu", pin_memory=True))
 
     @property
     def qsa_cuda_graph(self):
@@ -374,7 +401,10 @@ class Qwen4Q6Model(nn.Module):
                       chunked_attn: bool = True, fast_dispatch: bool = True,
                       pooled_view: bool = True, fixed_sparse_decode: bool = True,
                       chunked_skip_empty: bool = True, qsa_cuda_graph: bool = True,
-                      qsa_cuda_graph_full: bool = False):
+                      qsa_cuda_graph_full: bool = False, fused_finite_argmax: bool = False,
+                      q9_ops=None):
+        if type(fused_finite_argmax) is not bool:
+            raise ValueError("Expected boolean fused_finite_argmax")
         if type(fast_dispatch) is not bool:
             raise TypeError("Expected bool fast_dispatch")
         if not isinstance(resident, Q6Resident) or resident.bank.store is not store:
@@ -424,6 +454,8 @@ class Qwen4Q6Model(nn.Module):
         model._cuda_graph_pool, model._cuda_graph_stream = pool, stream
         model.qsa_cuda_graph = qsa_cuda_graph
         model.qsa_cuda_graph_full = qsa_cuda_graph_full
+        model.fused_finite_argmax = fused_finite_argmax
+        model._q9_ops = q9_ops
         model.sparse_decode = sparse_decode
         model.chunked_attn = chunked_attn
         model.pooled_view = pooled_view
@@ -462,6 +494,9 @@ class Qwen4Q6Model(nn.Module):
         self._cuda_graph_pool = self._cuda_graph_stream = None
         self.experts.clear()
         self._handles.close()
+        if self._q9_ops is not None:
+            ops, self._q9_ops = self._q9_ops, None
+            ops.close()
 
     def _check_open(self):
         if self.bank is None:
@@ -596,7 +631,7 @@ class Qwen4Q6Model(nn.Module):
         return hidden, logits
 
     def _run(self, ids, work, *, prefill_chunk, compute_logits=True, all_logits=False,
-             cancel=None, record_nodes=False, profile=False):
+             cancel=None, record_nodes=False, profile=False, fused_argmax=None):
         _check_chunk(prefill_chunk)
         bank = self.bank
         fast = self.fast_dispatch and not profile and not record_nodes and _can_dispatch(bank)
@@ -656,7 +691,11 @@ class Qwen4Q6Model(nn.Module):
             if result.ndim != 2 or len(result) != len(selected) or not result.size(1):
                 raise ValueError("Invalid logits")
         # This reduction also completes the stream before querying any event pairs.
-        if not torch.isfinite(result).all():
+        if (fused_argmax is not None and compute_logits and not all_logits and not profile
+                and not record_nodes and result.is_cuda and result.dtype == torch.float32
+                and result.is_contiguous()):
+            result = fused_argmax(result[0])
+        elif not torch.isfinite(result).all():
             raise ValueError("Non-finite Qwen4 output")
         if fast:
             if cancel is not None:
@@ -745,6 +784,9 @@ class Qwen4Q6Model(nn.Module):
         started = perf_counter()
         with self._transaction(state) as work:
             next_id = None
+            selector = None
+            if forced is None and not profile and self.fused_finite_argmax:
+                selector = self._token_selector()
             if self.fast_dispatch and not profile and limit > 1:
                 next_id = torch.empty(1, dtype=torch.int64, device="cpu")
                 if _can_dispatch(self.bank):
@@ -755,17 +797,18 @@ class Qwen4Q6Model(nn.Module):
                         for shape in ((1, 4, 2048), (1, 4, 2048), (1, 2048), (1, 4), (1, vocab)))
             step_start = started
             for step in range(limit):
-                output = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel, profile=profile)
+                output = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel,
+                                   profile=profile, fused_argmax=selector)
                 if profile:
                     logits, timings = output
                     result["profile"].append(timings)
                 else:
                     logits = output
-                scores = logits[0]
+                scores = None if isinstance(logits, int) else logits[0]
                 if step == 0:
                     result["prefill_ms"] = (perf_counter() - started) * 1000
                 if forced is None:
-                    token = scores.argmax().item()
+                    token = logits if scores is None else scores.argmax().item()
                 else:
                     token = forced[step]
                     result["forced_trace"].append(_forced_step(scores, token))
