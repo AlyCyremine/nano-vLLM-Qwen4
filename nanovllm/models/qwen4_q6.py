@@ -274,7 +274,7 @@ class Qwen4Q6Model(nn.Module):
         self.ple = ple
         self.qsa = qsa
         self.fast_qsa = fast_qsa
-        self.qsa_cuda_graph = False
+        self.qsa_cuda_graph = True
         self.qsa_cuda_graph_full = False
         self._cuda_graph_pool = self._cuda_graph_stream = None
         self.fast_dispatch = fast_dispatch
@@ -373,7 +373,7 @@ class Qwen4Q6Model(nn.Module):
                       compact_index_raw: bool = True, sparse_decode: bool = True,
                       chunked_attn: bool = True, fast_dispatch: bool = True,
                       pooled_view: bool = True, fixed_sparse_decode: bool = True,
-                      chunked_skip_empty: bool = True, qsa_cuda_graph: bool = False,
+                      chunked_skip_empty: bool = True, qsa_cuda_graph: bool = True,
                       qsa_cuda_graph_full: bool = False):
         if type(fast_dispatch) is not bool:
             raise TypeError("Expected bool fast_dispatch")

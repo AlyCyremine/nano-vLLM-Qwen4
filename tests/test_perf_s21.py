@@ -657,7 +657,7 @@ class ModelTests(TensorTests):
 
     def test_from_resident_and_property_default_and_strict_bool(self):
         with self.resident("cpu") as model:
-            self.assertIs(model.qsa_cuda_graph, False)
+            self.assertIs(model.qsa_cuda_graph, True)
             self.assertIsNone(model._cuda_graph_pool)
             store = model._store
             resident = Mock(spec=engine.Q6Resident, bank=model.bank)
@@ -710,6 +710,7 @@ class ModelTests(TensorTests):
             with self.subTest(fast=fast), patch.multiple(engine, _GDN=(0, 1, 2), _QSA=(3, 7)), \
                     s14.small_model(CUDA) as model, patch.object(engine, "signature", checked_signature):
                 model.fast_dispatch = fast
+                model.qsa_cuda_graph = False
                 state = model.new_state()
                 model.prefill([4] * 7, state)
                 before, ref, version = state.clone(), state.clone(), state._version
@@ -809,7 +810,7 @@ class ModelTests(TensorTests):
             with patch.object(engine, "signature", side_effect=AssertionError("native reflection")):
                 options = model._qsa_options(model.qsa[3].forward)
             self.assertIs(options["qsa_cuda_graph_full"], True)
-            self.assertIs(options["qsa_cuda_graph"], False)
+            self.assertIs(options["qsa_cuda_graph"], True)
 
         with patch.multiple(engine, _GDN=(0, 1, 2), _QSA=(3,)), s14.small_model() as model:
             native = model.qsa[3]
