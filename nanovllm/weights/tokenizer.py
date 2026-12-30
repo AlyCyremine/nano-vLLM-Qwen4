@@ -72,10 +72,44 @@ def render_followup(prompt, *, enable_thinking=False):
     return f"\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{suffix}"
 
 
+def render_messages(messages, *, enable_thinking=False):
+    """Render a complete text conversation ending in a user turn."""
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages must be a nonempty list")
+    systems = []
+    parts = []
+    expected = "user"
+    for i, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise ValueError(f"messages[{i}] must be an object")
+        role, content = message.get("role"), message.get("content")
+        if not isinstance(content, str) or not content:
+            raise ValueError(f"messages[{i}].content must be a nonempty string")
+        if role == "system" and not parts:
+            systems.append(content)
+            continue
+        if role != expected:
+            raise ValueError(f"messages[{i}].role must be {expected} after any initial system messages")
+        if role == "assistant":
+            parts.append(content + "<|im_end|>")
+            expected = "user"
+            continue
+        if not parts:
+            system = "<|im_end|>\n<|im_start|>system\n".join(systems) if systems else None
+            parts.append(render_chat(content, system=system, enable_thinking=enable_thinking))
+        else:
+            parts.append(render_followup(content, enable_thinking=enable_thinking))
+        expected = "assistant"
+    if expected != "assistant":
+        raise ValueError("messages must end with a user turn")
+    return "".join(parts)
+
+
 class Qwen4Tokenizer:
     eos_token_ids = (248046, 248044)
     render_chat = staticmethod(render_chat)
     render_followup = staticmethod(render_followup)
+    render_messages = staticmethod(render_messages)
 
     @classmethod
     def from_dir(cls, config_dir):
