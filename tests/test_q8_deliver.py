@@ -1,5 +1,6 @@
 """Exercise delivery against the real HTTP/SSE service with a CPU-only token source."""
 from contextlib import redirect_stderr
+from http.client import HTTPConnection
 from io import StringIO
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
@@ -74,6 +76,20 @@ def child(fault, argv):
         runtime[fault] = "b" * len(runtime[fault])
     source = Tokens()
     serve.serve(serve.InferenceService(args, source, source, runtime=runtime))
+    if number == 1 and fault in ("status", "missing", "wrong_id", "short", "wrong_error"):
+        records = [json.loads(line) for line in args.diag_log.read_text(encoding="utf8").splitlines()]
+        disconnect, = [r for r in records if r["status"] == 499]
+        if fault == "status":
+            disconnect["status"] = 200
+        elif fault == "missing":
+            records.remove(disconnect)
+        elif fault == "wrong_id":
+            disconnect["request_id"] = "chatcmpl-" + "0" * 32
+        elif fault == "wrong_error":
+            disconnect["error"] = None
+        else:
+            records = [records[0], disconnect]
+        args.diag_log.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf8")
     leaks = {"alpha": (1, "ALPHA-91"), "answer": (1, "answer=323"),
              "beta": (2, "BETA-42"), "fallback": (3, delivery.MATH)}
     if fault in leaks and leaks[fault][0] == number:
@@ -116,6 +132,26 @@ foreach ($taskName in 'q6','q7','q8') {
             '--model','C:\test path\','--config-dir','a\"b','--skip-q5')
     } catch { if ($_.Exception.Message -ne 'captured') { throw } }
 }
+$global:samples = 0
+function nvidia-smi {
+    $global:LASTEXITCODE = 0
+    if (++$global:samples -eq 1) { '6000, 32, 40' } else { '500, 32, 40' }
+}
+function Start-Process {
+    $global:trial = [pscustomobject]@{Id=-12345;HasExited=$false}
+    Add-Member -InputObject $global:trial -MemberType ScriptMethod -Name WaitForExit -Value { $false }
+    Add-Member -InputObject $global:trial -MemberType ScriptMethod -Name Dispose -Value {}
+    $global:trial
+}
+function taskkill {
+    $global:killArgs = $args -join ' '
+    $global:trial.HasExited = $true
+}
+try {
+    & ./scripts/qwen4_q2_trials.ps1 -Task q8 -Run pressure
+    throw 'missing pressure failure'
+} catch { if ($_.Exception.Message -notlike 'Host pressure:*') { throw } }
+if ($global:killArgs -ne '/PID -12345 /T /F') { exit 9 }
 exit 0
 """
         result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
@@ -129,6 +165,55 @@ exit 0
             self.assertEqual(route[4].replace("\\", "/"), f'"C:/work space/runs/{task}/route/measure"')
             self.assertEqual(route[5:], ['"--model"', r'"C:\test path\\"', '"--config-dir"',
                                          r'"a\\\"b"', '"--skip-q5"'])
+
+    @unittest.skipUnless(os.name == "nt", "Windows process jobs")
+    def test_job_owner_killed(self):
+        import _winapi
+
+        # The venv launcher and the Python process owning the job can have different PIDs.
+        owner_file = self.out.parent / "owner"
+        ready = self.out / "ready-boot1.json"
+        proc = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()),
+                                 "--accept", str(self.out)])
+        handles = []
+        try:
+            deadline = monotonic() + 20
+            while not ready.exists():
+                self.assertIsNone(proc.poll())
+                self.assertLess(monotonic(), deadline)
+                sleep(.02)
+            info = json.loads(ready.read_bytes())
+            for pid in (int(owner_file.read_text()), info["pid"]):
+                handles.append(_winapi.OpenProcess(0x100001, False, pid))  # SYNCHRONIZE | TERMINATE
+            owner, service = handles
+            conn = HTTPConnection("127.0.0.1", info["port"], timeout=3)
+            try:
+                conn.request("GET", "/health")
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.load(response)["status"], "ok")
+            finally:
+                conn.close()
+            self.assertEqual(_winapi.WaitForSingleObject(service, 0), _winapi.WAIT_TIMEOUT)
+            _winapi.TerminateProcess(owner, 37)
+            self.assertEqual(proc.wait(timeout=10), 37)
+            self.assertEqual(_winapi.WaitForSingleObject(service, 10000), _winapi.WAIT_OBJECT_0)
+            try:
+                with self.assertRaises(ConnectionRefusedError):
+                    conn.request("GET", "/health")
+            finally:
+                conn.close()
+        finally:
+            for handle in handles:
+                try:
+                    if _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT:
+                        _winapi.TerminateProcess(handle, 38)
+                        _winapi.WaitForSingleObject(handle, 5000)
+                finally:
+                    _winapi.CloseHandle(handle)
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
 
     def test_arguments(self):
         base = ["--out", str(self.out)]
@@ -226,6 +311,21 @@ exit 0
         records = (self.out / "none/diag-boot1.jsonl").read_text().splitlines()
         self.assertIn(499, [json.loads(line)["status"] for line in records])
 
+    def test_disconnect_diagnostics(self):
+        for fault in ("status", "missing", "wrong_id", "short", "wrong_error"):
+            with self.subTest(fault=fault):
+                report = self.deliver(fault)
+                boot, = report["boots"]
+                self.assertTrue(boot["graceful"])
+                self.assertFalse(boot["privacy"]["passed"])
+                if fault == "short":
+                    self.assertEqual(boot["privacy"]["records"], 2)
+                    self.assertEqual(report["error"], "missing diagnostics")
+                elif fault == "missing":
+                    self.assertIn(report["error"], ("missing diagnostics", "missing disconnect diagnostic"))
+                else:
+                    self.assertEqual(report["error"], "missing disconnect diagnostic")
+
     def test_skip_q5(self):
         report = self.deliver(skip=True)
         self.assertTrue(report["skip_q5"])
@@ -254,6 +354,12 @@ exit 0
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--accept"]:
+        out = Path(sys.argv[2])
+        (out.parent / "owner").write_text(str(os.getpid()))
+        sys.exit(delivery.main(["--out", str(out), "--skip-q5"],
+                               service_cmd=[sys.executable, "-B", str(Path(__file__).resolve()),
+                                            "--child", "none"]))
     if sys.argv[1:2] == ["--child"]:
         sys.exit(child(sys.argv[2], sys.argv[3:]))
     unittest.main()

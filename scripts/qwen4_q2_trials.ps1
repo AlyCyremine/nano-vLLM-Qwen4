@@ -75,6 +75,12 @@ try {
         exit $proc.ExitCode
     }
 } finally {
-    if (-not $proc.HasExited) { $proc.Kill() }
+    if (-not $proc.HasExited) {
+        try {
+            & taskkill /PID $proc.Id /T /F 2>$null | Out-Null
+        } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+        }
+    }
     $proc.Dispose()
 }

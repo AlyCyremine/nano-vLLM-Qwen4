@@ -16,7 +16,7 @@ import unittest
 
 import torch
 
-from nanovllm.weights.tokenizer import render_chat, render_followup, render_messages
+from nanovllm.weights.tokenizer import Qwen4Tokenizer, render_chat, render_followup, render_messages
 from scripts import qwen4_serve as serve
 from scripts.qwen4_q7 import fingerprint
 from tests import test_q6_engine as q6
@@ -159,8 +159,41 @@ class ContractTests(unittest.TestCase):
                 "<|im_start|>system\nb", "<|im_start|>system\na<|im_end|>\n<|im_start|>system\nb")
             for reply, question in (("甲\n", "2"), (" 乙", "3")):
                 turns.extend([msg(reply, "assistant"), msg(question)])
-                expected += reply + "<|im_end|>" + render_followup(question, **opts)
+                expected += ("</think>" if thinking else "") + reply + "<|im_end|>"
+                expected += render_followup(question, **opts)
                 self.assertEqual(render_messages(turns, **opts), expected)
+
+    def test_reasoning_history(self):
+        for content, reasoning, expected in (
+                ("A", "R", "R</think>A"), ("", "R", "R</think>"),
+                ("R</think>A", None, "R</think>A"), ("<think>R</think>A", None, "R</think>A")):
+            reply = msg(content, "assistant")
+            if reasoning is not None:
+                reply["reasoning_content"] = reasoning
+            turns = [msg("1"), reply, msg("2")]
+            self.assertEqual(render_messages(turns, enable_thinking=True),
+                             render_chat("1", enable_thinking=True) + expected + "<|im_end|>"
+                             + render_followup("2", enable_thinking=True))
+        for turns in ([dict(msg("u"), reasoning_content="R")],
+                      [dict(msg("s", "system"), reasoning_content="R"), msg("u")],
+                      *([msg("u"), dict(msg(c, "assistant"), reasoning_content=r), msg("v")]
+                        for c, r in (("", ""), (" ", "\n"), ("A", 1), ("</think>A", "R")))):
+            with self.subTest(turns=turns), self.assertRaises(ValueError):
+                render_messages(turns, enable_thinking=True)
+
+    def test_reasoning_field_requires_assistant(self):
+        for role in ("user", "system"):
+            turns = [dict(msg("a", role), reasoning_content=None)]
+            if role == "system":
+                turns.append(msg("b"))
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                render_messages(turns, enable_thinking=True)
+
+    def test_no_empty_assistant_when_thinking_disabled(self):
+        # Without thinking the reasoning is omitted, leaving no assistant text.
+        reply = dict(msg("", "assistant"), reasoning_content="R")
+        with self.assertRaises(ValueError):
+            render_messages([msg("a"), reply, msg("b")], enable_thinking=False)
 
     def test_invalid_messages(self):
         u, a, s = msg("u"), msg("a", "assistant"), msg("s", "system")
@@ -244,6 +277,91 @@ class HttpTests(Protocol):
         while not predicate():
             self.assertLess(monotonic(), deadline)
             sleep(.01)
+
+    def test_completion_options(self):
+        self.start()
+        status, body = request(self.port, data=dict(messages=self.turns, max_completion_tokens=1))
+        self.assertEqual(status, 200)
+        self.assertEqual(body["usage"]["completion_tokens"], 1)
+        self.assertEqual(len(body["choices"][0]["message"]["content"]), 1)
+        before = self.snapshot()
+        for opts in (dict(max_tokens=2, max_completion_tokens=1), dict(enable_mtp=True),
+                     dict(top_p=.9), dict(tools=[]), dict(max_completion_tokens=True),
+                     dict(max_completion_tokens=-1), dict(max_completion_tokens=1.5)):
+            with self.subTest(opts=opts):
+                status, body = request(self.port, data=dict(messages=self.turns, **opts))
+                self.assertEqual(status, 400)
+                self.assertEqual(body["error"]["type"], "invalid_request_error")
+                self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipUnless(MODEL, "Qwen4 tokenizer metadata")
+    def test_thinking_roundtrip(self):
+        self.codec = Qwen4Tokenizer.from_dir(Path(MODEL).parent / "hf-metadata")
+        self.assertEqual(self.codec.encode("</think>"), [248069])
+        # Only the synthetic embedding table has a small vocabulary. Keep original
+        # IDs throughout tokenization, session matching and the Q6 transaction.
+        lookup = self.bank.store.lookup
+        self.bank.store.lookup = lambda name, ids: lookup(name, [i % 32 for i in ids])
+        self.start()
+        session = self.service.session
+
+        def complete(turns, tokens, stream, thinking=True):
+            sequence = iter(tokens)
+
+            def head(hidden):
+                logits = hidden.new_zeros((len(hidden), 248070))
+                logits[:, next(sequence)] = 100
+                return logits
+
+            self.bank.head_logits = head
+            status, body = request(self.port, data=dict(messages=turns, stream=stream,
+                                   max_tokens=len(tokens), enable_thinking=thinking))
+            self.assertEqual(status, 200, body)
+            if stream:
+                *frames, done, end = body.split("\n\n")
+                self.assertEqual((done, end), ("data: [DONE]", ""))
+                *chunks, body = [json.loads(frame[6:]) for frame in frames]
+                self.assertEqual(body["choices"][0]["delta"], {})
+                reply = msg("", "assistant")
+                for chunk in chunks:
+                    delta = chunk["choices"][0]["delta"]
+                    self.assertEqual(len(delta), 1)
+                    key, value = next(iter(delta.items()))
+                    if key == "reasoning_content":
+                        self.assertFalse(reply["content"])
+                    reply[key] = reply.get(key, "") + value
+            else:
+                reply = body["choices"][0]["message"]
+            self.assertEqual(body["usage"]["completion_tokens"], len(tokens))
+            return reply, body["qwen4_stats"]
+
+        encode = self.codec.encode
+        tokens = encode("思考</think>答案") + [248046]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                reply, _ = complete(self.turns, tokens, stream)
+                self.assertEqual(reply, dict(msg("答案", "assistant"), reasoning_content="思考"))
+                committed = tuple(encode(render_chat(self.turns[0]["content"], enable_thinking=True))
+                                  + tokens[:-1])
+                self.assertEqual(session.committed_ids, committed)
+                turns = self.turns + [reply, msg("next")]
+                second, stats = complete(turns, tokens, stream)
+                self.assertEqual(second, reply)
+                self.assertTrue(stats["prefix_reused"])
+                self.assertEqual(stats["reused_tokens"], len(committed))
+                reply.pop("reasoning_content")
+                _, stats = complete(turns, tokens, stream)
+                self.assertFalse(stats["prefix_reused"])
+                expected = (render_chat(self.turns[0]["content"], enable_thinking=True)
+                            + "</think>答案<|im_end|>" + render_followup("next", enable_thinking=True))
+                self.assertEqual(session.committed_ids, tuple(encode(expected) + tokens[:-1]))
+                repeated = encode("思考</think>A</think>B")
+                self.assertEqual(complete(self.turns, repeated, stream)[0],
+                                 dict(msg("AB", "assistant"), reasoning_content="思考"))
+                self.assertEqual(complete(self.turns, encode("思考"), stream)[0],
+                                 dict(msg("", "assistant"), reasoning_content="思考"))
+                self.assertEqual(complete(self.turns, tokens, stream, False)[0],
+                                 msg("思考答案", "assistant"))
 
     def test_routes(self):
         self.start()
@@ -404,6 +522,26 @@ class HttpTests(Protocol):
         reply, stats = self.chat(turns)
         self.assertTrue(reply)
         self.assertTrue(stats["prefix_reused"])
+
+    def test_timeout_after_commit(self):
+        self.start()
+        original = self.service.session.generate
+        observed = []
+
+        def hold_committed(*args, **kwargs):
+            result = original(*args, **kwargs)
+            observed.append((self.snapshot(), kwargs["cancel"].wait(3)))
+            return result
+
+        self.service.session.generate = hold_committed
+        status, body = request(self.port, data=dict(messages=self.turns, timeout_s=.75))
+        self.assertEqual(status, 200, body)
+        self.assertTrue(self.service.session.committed_ids)
+        self.assertEqual(observed, [(self.snapshot(), True)])
+        self.assertEqual(body["usage"]["completion_tokens"], 3)
+        self.wait_for(lambda: self.log.exists() and self.log.stat().st_size)
+        row = json.loads(self.log.read_bytes())
+        self.assertEqual((row["request_id"], row["status"], row["error"]), (body["id"], 200, None))
 
     def test_active_timeout(self):
         self.start()

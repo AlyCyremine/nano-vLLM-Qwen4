@@ -83,7 +83,12 @@ def render_messages(messages, *, enable_thinking=False):
         if not isinstance(message, dict):
             raise ValueError(f"messages[{i}] must be an object")
         role, content = message.get("role"), message.get("content")
-        if not isinstance(content, str) or not content:
+        reasoning = message.get("reasoning_content")
+        if role != "assistant" and "reasoning_content" in message:
+            raise ValueError(f"messages[{i}].reasoning_content is only allowed for assistant messages")
+        if reasoning is not None and not isinstance(reasoning, str):
+            raise ValueError(f"messages[{i}].reasoning_content must be a string or null")
+        if not isinstance(content, str) or (role != "assistant" and not content):
             raise ValueError(f"messages[{i}].content must be a nonempty string")
         if role == "system" and not parts:
             systems.append(content)
@@ -91,6 +96,19 @@ def render_messages(messages, *, enable_thinking=False):
         if role != expected:
             raise ValueError(f"messages[{i}].role must be {expected} after any initial system messages")
         if role == "assistant":
+            if not enable_thinking and not content.strip():
+                raise ValueError(f"messages[{i}].content must not be blank when thinking is disabled")
+            if not content.strip() and not (reasoning or "").strip():
+                raise ValueError(f"messages[{i}] requires content or reasoning_content")
+            if enable_thinking:
+                if reasoning is not None:
+                    if "</think>" in content or "</think>" in reasoning:
+                        raise ValueError(f"messages[{i}] has a duplicate </think> boundary")
+                    content = reasoning + "</think>" + content
+                elif "</think>" in content:
+                    content = content.removeprefix("<think>")
+                else:
+                    content = "</think>" + content
             parts.append(content + "<|im_end|>")
             expected = "user"
             continue

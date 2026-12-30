@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
 import math
+import os
 from pathlib import Path
 import re
 import signal
@@ -91,6 +92,10 @@ def read_stream(response, sock, row, disconnect):
         delta = event["choices"][0]["delta"]
         row["events"] += 1
         if disconnect:
+            request_id = event.get("id")
+            check(isinstance(request_id, str) and re.fullmatch(r"chatcmpl-[0-9a-f]{32}", request_id),
+                  "disconnect request id")
+            row["request_id"] = request_id
             # HTTPResponse retains a makefile reference even after socket.close().
             sock.shutdown(socket.SHUT_RDWR)
             sock.close()
@@ -234,12 +239,21 @@ def privacy(path, boot, markers):
             record[key] = value
         return record
 
+    requests = boot["requests"]
+    disconnect_id = requests.get("disconnect", {}).get("request_id")
+    if boot.get("number") == 1 or "disconnect" in requests:
+        check(bool(disconnect_id), "missing disconnect request id")
+    disconnected = False
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             record = json.loads(line, object_pairs_hook=inspect)
             check(isinstance(record, dict) and record, "invalid diagnostic")
             result["records"] += 1
-    check(result["records"] >= 2, "missing diagnostics")
+            if (disconnect_id and record.get("request_id") == disconnect_id
+                    and record.get("status") == 499 and record.get("error") == "client_disconnected"):
+                disconnected = True
+    check(result["records"] >= max(2, len(requests)), "missing diagnostics")
+    check(not disconnect_id or disconnected, "missing disconnect diagnostic")
     result["passed"] = True
 
 
@@ -276,6 +290,65 @@ def stop(proc, boot):
         boot.update(returncode=proc.returncode, shutdown_s=monotonic() - start)
 
 
+def start_service(cmd):
+    if os.name != "nt":
+        return subprocess.Popen(cmd), None
+
+    import ctypes as ct
+    from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
+
+    class BasicLimits(ct.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ct.c_int64), ("PerJobUserTimeLimit", ct.c_int64),
+                    ("LimitFlags", DWORD), ("MinimumWorkingSetSize", ct.c_size_t),
+                    ("MaximumWorkingSetSize", ct.c_size_t), ("ActiveProcessLimit", DWORD),
+                    ("Affinity", ct.c_size_t), ("PriorityClass", DWORD), ("SchedulingClass", DWORD)]
+
+    class ExtendedLimits(ct.Structure):
+        _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", ct.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ct.c_size_t), ("JobMemoryLimit", ct.c_size_t),
+                    ("PeakProcessMemoryUsed", ct.c_size_t), ("PeakJobMemoryUsed", ct.c_size_t)]
+
+    check(ct.sizeof(ExtendedLimits) == 144 and BasicLimits.LimitFlags.offset == 16,
+          "Windows x64 job layout")
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    create = ct.WINFUNCTYPE(HANDLE, LPVOID, LPCWSTR, use_last_error=True)(
+        ("CreateJobObjectW", kernel))
+    configure = ct.WINFUNCTYPE(BOOL, HANDLE, DWORD, LPVOID, DWORD, use_last_error=True)(
+        ("SetInformationJobObject", kernel))
+    assign = ct.WINFUNCTYPE(BOOL, HANDLE, HANDLE, use_last_error=True)(
+        ("AssignProcessToJobObject", kernel))
+    close = ct.WINFUNCTYPE(BOOL, HANDLE, use_last_error=True)(("CloseHandle", kernel))
+    resume = ct.WINFUNCTYPE(ct.c_long, HANDLE)(("NtResumeProcess", ct.WinDLL("ntdll")))
+    job = create(None, None)
+    if not job:
+        raise ct.WinError(ct.get_last_error())
+
+    def close_job():
+        if not close(job):
+            raise ct.WinError(ct.get_last_error())
+
+    proc = None
+    try:
+        limits = ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not configure(job, 9, ct.byref(limits), ct.sizeof(limits)):
+            raise ct.WinError(ct.get_last_error())
+        # CREATE_SUSPENDED prevents model loading or spawning before assignment.
+        proc = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | 0x4)
+        if not assign(job, int(proc._handle)):
+            raise ct.WinError(ct.get_last_error())
+        check(resume(int(proc._handle)) == 0, "service resume")
+        return proc, close_job
+    except BaseException:
+        try:
+            if proc is not None:
+                proc.kill()
+                proc.wait()
+        finally:
+            close_job()
+        raise
+
+
 def run_boot(args, number, report, service_cmd):
     mode = "q5" if number == 3 else "q6"
     boot = dict(number=number, mode=mode, status="FAIL")
@@ -284,7 +357,7 @@ def run_boot(args, number, report, service_cmd):
     diag = args.out / f"diag-boot{number}.jsonl"
     cmd = command(args, mode, ready, diag, service_cmd)
     start = monotonic()
-    proc = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    proc, close_job = start_service(cmd)
     try:
         while not ready.exists():
             check(proc.poll() is None, "startup exit")
@@ -323,7 +396,11 @@ def run_boot(args, number, report, service_cmd):
             probe.turns("BETA-42")
     finally:
         boot.setdefault("boot_s", monotonic() - start)
-        stop(proc, boot)
+        try:
+            stop(proc, boot)
+        finally:
+            if close_job:
+                close_job()
     privacy(diag, boot, probe.private)
     boot["status"] = "PASS"
 

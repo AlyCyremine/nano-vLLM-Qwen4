@@ -139,6 +139,10 @@ class SingleSlotScheduler:
 def parse_request(data, args):
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object")
+    unsupported = data.keys() - {"model", "messages", "max_tokens", "max_completion_tokens",
+                                 "stream", "enable_thinking", "ignore_eos", "temperature", "n", "timeout_s"}
+    if unsupported:
+        raise ValueError("Unsupported fields: " + ", ".join(sorted(unsupported)))
     if data.get("model", MODEL) != MODEL:
         raise ValueError(f"model must be {MODEL}")
     for key in ("stream", "enable_thinking", "ignore_eos"):
@@ -149,9 +153,12 @@ def parse_request(data, args):
         raise ValueError("Only deterministic greedy decoding (temperature=0) is supported")
     if type(data.get("n", 1)) is not int or data.get("n", 1) != 1:
         raise ValueError("Only n=1 is supported")
-    limit = data.get("max_tokens", args.default_max_tokens)
-    if type(limit) is not int or limit < 0:
-        raise ValueError("max_tokens must be a nonnegative integer")
+    for key in ("max_tokens", "max_completion_tokens"):
+        if key in data and (type(data[key]) is not int or data[key] < 0):
+            raise ValueError(f"{key} must be a nonnegative integer")
+    limit = data.get("max_tokens", data.get("max_completion_tokens", args.default_max_tokens))
+    if data.get("max_completion_tokens", limit) != limit:
+        raise ValueError("max_tokens and max_completion_tokens must agree")
     timeout = data.get("timeout_s", args.request_timeout)
     if type(timeout) not in (float, int) or not 0 < timeout <= args.request_timeout:
         raise ValueError(f"timeout_s must be positive and at most {args.request_timeout}")
@@ -191,29 +198,31 @@ class InferenceService:
                 prefix_session=prefix)
 
     def generate(self, ids, limit, data, cancel, publish, metrics, started):
-        emitted = []
-        visible = ""
-        body_start = None if data.get("enable_thinking") else 0
-
-        def send(text):
-            nonlocal visible
-            # A partial UTF-8 sequence decodes to one trailing replacement,
-            # even on the final decode when generation hits the token limit.
-            text = text.removesuffix("\ufffd")
-            if metrics["ttft_ms"] is None and body_start is not None and text[body_start:].strip():
-                metrics["ttft_ms"] = (monotonic() - started) * 1000
-            if publish and len(text) > len(visible):
-                publish(text[len(visible):])
-            visible = text
+        message = dict(role="assistant", content="")
+        field = "content"
+        if data.get("enable_thinking"):
+            field = "reasoning_content"
+            message[field] = ""
+        segment = []
 
         def receive(token):
-            nonlocal body_start
-            emitted.append(token)
-            metrics["completion_tokens"] = len(emitted)
-            text = self.tokenizer.decode(emitted, skip_special_tokens=True)
-            if body_start is None and token == 248069:
-                body_start = len(text)
-            send(text)
+            nonlocal field
+            if cancel.is_set():
+                raise CancelledError()
+            metrics["completion_tokens"] += 1
+            if field == "reasoning_content" and token == 248069:
+                field = "content"
+                segment.clear()
+                return
+            segment.append(token)
+            # Keep incomplete UTF-8 bytes local to this segment.
+            text = self.tokenizer.decode(segment, skip_special_tokens=True).removesuffix("\ufffd")
+            if field == "content" and metrics["ttft_ms"] is None and text.strip():
+                metrics["ttft_ms"] = (monotonic() - started) * 1000
+            previous = len(message[field])
+            if publish and len(text) > previous:
+                publish({field: text[previous:]})
+            message[field] = text
 
         options = dict(max_new_tokens=limit, max_context=self.args.max_len,
                        prefill_chunk=self.args.prefill_chunk, stop_token_ids=self.tokenizer.eos_token_ids,
@@ -223,13 +232,12 @@ class InferenceService:
             result = self.model.generate(ids, self.state, **options)
         else:
             result = self.session.generate(ids, **options)
-        send(self.tokenizer.decode(result["tokens"], skip_special_tokens=True))
         metrics.update(completion_tokens=len(result["tokens"]), decode_tok_s=result.get("decode_tok_s"),
                        total_ms=(monotonic() - started) * 1000, stop_reason=result["stop_reason"],
                        prefix_reused=result.get("prefix_reused", False),
                        reused_tokens=result.get("reused_tokens", 0),
-                       prefilled_tokens=result.get("prefilled_tokens", len(ids) if emitted else 0))
-        return visible
+                       prefilled_tokens=result.get("prefilled_tokens", len(ids) if result["tokens"] else 0))
+        return message
 
 
 class ChatHandler(BaseHTTPRequestHandler):
@@ -311,13 +319,13 @@ class ChatHandler(BaseHTTPRequestHandler):
         base = dict(id=self.metrics["request_id"], created=int(time()), model=MODEL,
                     object="chat.completion.chunk" if stream else "chat.completion")
 
-        def publish(piece):
+        def publish(delta):
             remaining = deadline - monotonic()
             if remaining <= 0 or self.cancel.is_set():
                 self.cancel.set()
                 raise CancelledError()
             self.connection.settimeout(min(30., remaining))
-            self.event(dict(base, choices=[dict(index=0, delta=dict(content=piece), finish_reason=None)]))
+            self.event(dict(base, choices=[dict(index=0, delta=delta, finish_reason=None)]))
 
         def expire():
             self.timed_out = True
@@ -343,9 +351,10 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self.metrics["prompt_tokens"] = len(ids)
                 if self.cancel.is_set() or monotonic() >= deadline:
                     raise CancelledError()
-                text = service.generate(ids, limit, data, self.cancel, publish if stream else None,
-                                        self.metrics, self.started)
-                if self.cancel.is_set():
+                message = service.generate(ids, limit, data, self.cancel, publish if stream else None,
+                                           self.metrics, self.started)
+                # A successful return commits state, even if expiry raced with it.
+                if self.disconnected:
                     raise CancelledError()
         except CancelledError:
             if self.disconnected:
@@ -359,6 +368,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             if watcher.ident is not None:
                 watcher.join()
 
+        if stream:
+            self.connection.settimeout(30.)
         stats = {k: self.metrics[k] for k in STATS}
         count = self.metrics["completion_tokens"]
         usage = dict(prompt_tokens=len(ids), completion_tokens=count, total_tokens=len(ids) + count)
@@ -369,7 +380,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.event(response)
             self.event(None)
         else:
-            choice["message"] = dict(role="assistant", content=text)
+            choice["message"] = message
             self.respond(200, response)
 
     def route(self, path):
