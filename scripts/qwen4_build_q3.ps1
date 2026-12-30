@@ -1,5 +1,6 @@
-param([switch]$Trace,[switch]$Decode,[switch]$Q5,[switch]$Q6,[switch]$Q7Ref)
+param([switch]$Trace,[switch]$Decode,[switch]$Q5,[switch]$Q6,[switch]$Q7Ref,[switch]$Q6Profile)
 $ErrorActionPreference = "Stop"
+if ($Q6Profile -and ($Q6 -or $Q5 -or $Q7Ref -or $Decode -or $Trace)) { throw "Select -Q6Profile alone" }
 if ($Q7Ref -and ($Q6 -or $Q5 -or $Decode -or $Trace)) { throw "Select -Q7Ref alone" }
 if ($Q6 -and ($Q5 -or $Decode -or $Trace)) { throw "Select -Q6 alone" }
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
@@ -42,6 +43,8 @@ Push-Location "$rt/win"
 try {
     $clArgs = if ($Q7Ref) {
         @('/nologo','/utf-8','/EHsc','/std:c++17','/O2','/MD','/DQ7_REF',"/I$rt/include","$repo/scripts/qwen4_reference.cpp",'/Fo:q7_ref.obj','/Fe:q7_ref.exe','/link','llama.lib','ggml.lib','ggml-base.lib')
+    } elseif ($Q6Profile) {
+        @('/nologo','/utf-8','/EHsc','/std:c++17','/O2','/MD','/LD','/DQ6_PROFILE_HANDOFF',"/I$rt/include","$repo/csrc/q6_bridge.cpp",'/Fo:q6_profile_bridge.obj','/Fe:q6_profile_bridge.dll','/link','ggml.lib','ggml-base.lib')
     } elseif ($Q6) {
         @('/nologo','/utf-8','/EHsc','/std:c++17','/O2','/MD','/LD',"/I$rt/include","$repo/csrc/q6_bridge.cpp",'/Fo:q6_bridge.obj','/Fe:q6_bridge.dll','/link','ggml.lib','ggml-base.lib')
     } elseif ($Q5) {

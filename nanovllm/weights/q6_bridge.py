@@ -35,6 +35,54 @@ class Q6QsaPostIds(C.Structure):
     _fields_ = [(name, I) for name in _POST]
 
 
+class Q6HandoffStats(C.Structure):
+    _fields_ = [
+        ("gdn_input_handoff_ms", C.c_double),
+        ("gdn_g1_ms", C.c_double),
+        ("gdn_d2h_ms", C.c_double),
+        ("gdn_g2_launch_ms", C.c_double),
+        ("gdn_route_ms", C.c_double),
+        ("gdn_cpu_expert_ms", C.c_double),
+        ("gdn_g2_join_wait_ms", C.c_double),
+        ("gdn_h2d_ms", C.c_double),
+        ("gdn_g3_ms", C.c_double),
+        ("gdn_output_enqueue_ms", C.c_double),
+        ("gdn_calls", C.c_uint64),
+        ("qsa_input_handoff_ms", C.c_double),
+        ("qsa_g1_ms", C.c_double),
+        ("qsa_d2h_ms", C.c_double),
+        ("qsa_g2_launch_ms", C.c_double),
+        ("qsa_route_ms", C.c_double),
+        ("qsa_cpu_expert_ms", C.c_double),
+        ("qsa_g2_join_wait_ms", C.c_double),
+        ("qsa_h2d_ms", C.c_double),
+        ("qsa_g3_ms", C.c_double),
+        ("qsa_output_enqueue_ms", C.c_double),
+        ("qsa_calls", C.c_uint64),
+        ("hc_transfer_ms", C.c_double),
+        ("hc_compute_ms", C.c_double),
+        ("hc_enqueue_ms", C.c_double),
+        ("hc_calls", C.c_uint64),
+        ("linear_transfer_ms", C.c_double),
+        ("linear_compute_ms", C.c_double),
+        ("linear_enqueue_ms", C.c_double),
+        ("linear_calls", C.c_uint64),
+        ("head_transfer_ms", C.c_double),
+        ("head_compute_ms", C.c_double),
+        ("head_enqueue_ms", C.c_double),
+        ("head_calls", C.c_uint64),
+    ]
+
+    def as_dict(self):
+        return {name: getattr(self, name) for name, _ in self._fields_}
+
+
+def _handoff_api(lib):
+    return (getattr(lib, "q6_handoff_enable", None),
+            getattr(lib, "q6_handoff_reset", None),
+            getattr(lib, "q6_handoff_read", None))
+
+
 def _bindings(lib):
     bindings(lib)
     ptr = C.POINTER(P)
@@ -48,6 +96,12 @@ def _bindings(lib):
     lib.q6_gdn_moe_layer.argtypes = [P, P, I, I, C.POINTER(Q6LayerIds), P, P, P, P, P, stats]
     lib.q6_qsa_post_moe_layer.argtypes = [P, P, I, I, C.POINTER(Q6QsaPostIds), P, P, P, P, P, stats]
     lib.q6_experts_preload.argtypes = [P, stats]
+    enable, reset, read = _handoff_api(lib)
+    if all(fn is not None for fn in (enable, reset, read)):
+        enable.argtypes = [P, I]
+        reset.argtypes = [P]
+        read.argtypes = [P, C.POINTER(Q6HandoffStats)]
+        enable.restype = reset.restype = read.restype = I
 
 
 class Q6Backend(GroupedBackend):
@@ -175,6 +229,34 @@ class Q6PackedBank(Handle):
                 self.backend.lib.q6_bank_free(self.ptr)
                 self.ptr = None
                 self.backend.children.remove(self)
+
+    @property
+    def has_handoff_profile(self) -> bool:
+        b = self.backend
+        with b.lock:
+            self.live()
+            return all(fn is not None for fn in _handoff_api(b.lib))
+
+    def _handoff_call(self, name, *args):
+        b = self.backend
+        with b.lock:
+            self.live()
+            if any(fn is None for fn in _handoff_api(b.lib)):
+                raise NotImplementedError("Q6 handoff profiling is unavailable")
+            b.check(getattr(b.lib, name)(self.ptr, *args))
+
+    def set_handoff_profile(self, enabled: bool):
+        if type(enabled) is not bool:
+            raise TypeError("enabled must be a bool")
+        self._handoff_call("q6_handoff_enable", int(enabled))
+
+    def reset_handoff_profile(self):
+        self._handoff_call("q6_handoff_reset")
+
+    def read_handoff_profile(self) -> dict:
+        stats = Q6HandoffStats()
+        self._handoff_call("q6_handoff_read", C.byref(stats))
+        return stats.as_dict()
 
     def _tensor(self, x, shape):
         if (not isinstance(x, torch.Tensor) or x.shape != shape or x.device != self.backend.device

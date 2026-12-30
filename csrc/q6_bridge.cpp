@@ -1,5 +1,8 @@
 // Q6 fused CUDA/CPU bridge. Includes Q3's checked C ABI verbatim for backwards compatibility.
 #include "ggml-backend.h"
+#ifdef Q6_PROFILE_HANDOFF
+#include <type_traits>
+#endif
 
 namespace {
 // Q3 has one scratch allocation site. Scope the Q6 override to this thread
@@ -148,7 +151,75 @@ struct PinnedBuf {
     template<class T> T *as() const { return static_cast<T *>(ptr); }
 };
 
+#ifdef Q6_PROFILE_HANDOFF
+struct Q6HandoffStats {
+    double gdn_input_handoff_ms;
+    double gdn_g1_ms;
+    double gdn_d2h_ms;
+    double gdn_g2_launch_ms;
+    double gdn_route_ms;
+    double gdn_cpu_expert_ms;
+    double gdn_g2_join_wait_ms;
+    double gdn_h2d_ms;
+    double gdn_g3_ms;
+    double gdn_output_enqueue_ms;
+    uint64_t gdn_calls;
+    double qsa_input_handoff_ms;
+    double qsa_g1_ms;
+    double qsa_d2h_ms;
+    double qsa_g2_launch_ms;
+    double qsa_route_ms;
+    double qsa_cpu_expert_ms;
+    double qsa_g2_join_wait_ms;
+    double qsa_h2d_ms;
+    double qsa_g3_ms;
+    double qsa_output_enqueue_ms;
+    uint64_t qsa_calls;
+    double hc_transfer_ms;
+    double hc_compute_ms;
+    double hc_enqueue_ms;
+    uint64_t hc_calls;
+    double linear_transfer_ms;
+    double linear_compute_ms;
+    double linear_enqueue_ms;
+    uint64_t linear_calls;
+    double head_transfer_ms;
+    double head_compute_ms;
+    double head_enqueue_ms;
+    uint64_t head_calls;
+};
+
+// Dispatch once per entry. The false specialization has no probe clock reads.
+#define Q6_BEGIN auto execute = [&](auto enabled) { \
+    constexpr bool profile = decltype(enabled)::value; \
+    [[maybe_unused]] Clock::time_point tick;
+#define Q6_START if constexpr (profile) tick = Clock::now()
+#define Q6_MARK(field) if constexpr (profile) { \
+    const auto end = Clock::now(); \
+    b->handoff.field += std::chrono::duration<double, std::milli>(end - tick).count(); \
+    tick = end; }
+#define Q6_END(group) if constexpr (profile) ++b->handoff.group##_calls; }; \
+    if (b->handoff_enabled) execute(std::true_type{}); else execute(std::false_type{})
+#define Q6_TAIL(qsa) b->run_moe_tail<profile, qsa>(gs, experts, batch, stats)
+#define Q6_PHASE(field) if constexpr (profile) { \
+    const auto end = Clock::now(); \
+    (is_qsa ? handoff.qsa_##field : handoff.gdn_##field) += \
+        std::chrono::duration<double, std::milli>(end - tick).count(); \
+    tick = end; }
+#else
+#define Q6_BEGIN
+#define Q6_START
+#define Q6_MARK(field)
+#define Q6_END(group)
+#define Q6_TAIL(qsa) b->run_moe_tail(gs, experts, batch, stats)
+#define Q6_PHASE(field)
+#endif
+
 struct Q6Bank {
+#ifdef Q6_PROFILE_HANDOFF
+    bool handoff_enabled = false;
+    Q6HandoffStats handoff{};
+#endif
     Arena *a;
     Storage storage;
     std::vector<Tensor> w;
@@ -450,11 +521,19 @@ struct Q6Bank {
         return *item;
     }
 
+#ifdef Q6_PROFILE_HANDOFF
+    template<bool profile, bool is_qsa>
+#endif
     void run_moe_tail(Q6GraphSet &gs, Experts *experts, int T, Stats *stats) {
         auto gpu = a->s->backend;
+#ifdef Q6_PROFILE_HANDOFF
+        Clock::time_point tick;
+        Q6_START;
+#endif
         // Read x_ffn and router logits from GPU (g1 already synced by ggml_backend_graph_compute)
         ggml_backend_tensor_get(gs.out_x_ffn, h_x, 0, ggml_nbytes(gs.out_x_ffn));
         ggml_backend_tensor_get(gs.out_router, h_router, 0, ggml_nbytes(gs.out_router));
+        Q6_PHASE(d2h_ms);
 
         const bool gpu_experts = experts->a->s->gpu;
         need(!gpu_experts || experts->a != a, "GPU experts require a separate arena");
@@ -464,17 +543,22 @@ struct Q6Bank {
         st = {};
         auto run = [&] {
             host_route_top8(h_router, T, h_ids, h_probs);
+            Q6_PHASE(route_ms);
             for (int offset = 0; offset < T; offset += 128) {
                 experts->run(h_x + offset * 2048, h_ids + offset * 8, h_probs + offset * 8,
                              std::min(128, T - offset), h_y + offset * 2048, st);
             }
             st.total_ms = ms(start);
+            Q6_PHASE(cpu_expert_ms);
         };
+        Q6_START;
         if (gpu_experts) {
             need(ggml_backend_graph_compute(gpu, gs.g2) == GGML_STATUS_SUCCESS, "q6 shared failed");
+            Q6_PHASE(g2_launch_ms);
             run();
         } else {
             auto status = ggml_backend_graph_compute_async(gpu, gs.g2);
+            Q6_PHASE(g2_launch_ms);
             try {
                 need(status == GGML_STATUS_SUCCESS, "q6 shared async failed");
                 run();
@@ -483,11 +567,14 @@ struct Q6Bank {
                 throw;
             }
             ggml_backend_synchronize(gpu);
+            Q6_PHASE(g2_join_wait_ms);
         }
 
         // Upload routed output and run g3 (add + hc_ffn.combine)
         ggml_backend_tensor_set(gs.in_routed, h_y, 0, ggml_nbytes(gs.in_routed));
+        Q6_PHASE(h2d_ms);
         need(ggml_backend_graph_compute(gpu, gs.g3) == GGML_STATUS_SUCCESS, "q6 g3 failed");
+        Q6_PHASE(g3_ms);
     }
 };
 
@@ -534,6 +621,29 @@ API int q6_bank(Arena *a, const Q6Spec *spec, int n, Q6Bank **out, size_t *alloc
 
 API void q6_bank_free(Q6Bank *b) { delete b; }
 
+#ifdef Q6_PROFILE_HANDOFF
+API int q6_handoff_enable(Q6Bank *b, int enabled) {
+    return guard([&] {
+        need(b && (enabled == 0 || enabled == 1), "invalid handoff enable");
+        b->handoff_enabled = enabled != 0;
+    });
+}
+
+API int q6_handoff_reset(Q6Bank *b) {
+    return guard([&] {
+        need(b, "missing bank");
+        b->handoff = {};
+    });
+}
+
+API int q6_handoff_read(Q6Bank *b, Q6HandoffStats *out) {
+    return guard([&] {
+        need(b && out, "missing handoff arguments");
+        *out = b->handoff;
+    });
+}
+#endif
+
 API int q6_linear(Q6Bank *b, int gate, int up, int down, int batch, int k, int n,
                   const float *x, float *y, void *stream) {
     return guard([&] {
@@ -542,10 +652,16 @@ API int q6_linear(Q6Bank *b, int gate, int up, int down, int batch, int k, int n
         auto &p = b->get_linear(gate, up, down, batch);
         need(p.x->ne[0] == k && p.out->ne[0] == n, "unexpected matrix dims");
         auto &h = b->a->handoff;
+        Q6_BEGIN
+        Q6_START;
         need(h.wait(stream, h.event, 0) == 0, "workspace event wait");
         transfer(p.x->data, x, ggml_nbytes(p.x), stream);
+        Q6_MARK(linear_transfer_ms);
         p.compute();
+        Q6_MARK(linear_compute_ms);
         h.enqueue(y, p.out->data, ggml_nbytes(p.out), stream);
+        Q6_MARK(linear_enqueue_ms);
+        Q6_END(linear);
     });
 }
 
@@ -556,12 +672,18 @@ API int q6_hc_mix(Q6Bank *b, int i_norm, int i_down, int i_up, int batch,
         need(residual && mixed && inject, "missing HC tensors");
         auto &gs = b->get_hc(i_norm, i_down, i_up, batch);
         auto &h = b->a->handoff;
+        Q6_BEGIN
+        Q6_START;
         need(h.wait(stream, h.event, 0) == 0, "workspace event wait");
         transfer(gs.in_hidden->data, residual, ggml_nbytes(gs.in_hidden), stream);
+        Q6_MARK(hc_transfer_ms);
         need(ggml_backend_graph_compute(b->a->s->backend, gs.g1) == GGML_STATUS_SUCCESS,
              "q6_hc_mix failed");
+        Q6_MARK(hc_compute_ms);
         h.enqueue(mixed, gs.out_mixed->data, ggml_nbytes(gs.out_mixed), stream);
         h.enqueue(inject, gs.out_inj->data, ggml_nbytes(gs.out_inj), stream);
+        Q6_MARK(hc_enqueue_ms);
+        Q6_END(hc);
     });
 }
 
@@ -571,15 +693,21 @@ API int q6_head_logits(Q6Bank *b, int i_norm, int i_down, int i_up, int i_head, 
         need(b && batch >= 1 && batch <= 256, "batch out of range");
         need(residual && logits, "missing head tensors");
         auto &h = b->a->handoff;
+        Q6_BEGIN
         for (int offset = 0; offset < batch; offset += 64) {
             auto &gs = b->get_head(i_norm, i_down, i_up, i_head, std::min(64, batch - offset));
+            Q6_START;
             need(h.wait(stream, h.event, 0) == 0, "workspace event wait");
             transfer(gs.in_hidden->data, residual + offset * 8192, ggml_nbytes(gs.in_hidden), stream);
+            Q6_MARK(head_transfer_ms);
             need(ggml_backend_graph_compute(b->a->s->backend, gs.g1) == GGML_STATUS_SUCCESS,
                  "q6_head_logits failed");
+            Q6_MARK(head_compute_ms);
             h.enqueue(logits + size_t(offset) * gs.out_logits->ne[0], gs.out_logits->data,
                       ggml_nbytes(gs.out_logits), stream);
+            Q6_MARK(head_enqueue_ms);
         }
+        Q6_END(head);
     });
 }
 
@@ -595,22 +723,29 @@ API int q6_gdn_moe_layer(Q6Bank *b, Experts *experts, int layer, int batch,
         need(layer % 4 != 3, "expected GDN layer");
         auto &gs = b->get_gdn_moe(layer, batch, *ids);
         auto &h = b->a->handoff;
+        Q6_BEGIN
+        Q6_START;
         need(h.wait(stream, h.event, 0) == 0, "workspace event wait");
         // Fence each queued copy, including partial submissions on failure.
         h.enqueue(gs.in_hidden->data, const_cast<float *>(hidden_in), ggml_nbytes(gs.in_hidden), stream);
         h.enqueue(gs.in_conv->data, conv_state, ggml_nbytes(gs.in_conv), stream);
         h.enqueue(gs.in_rec->data, rec_state, ggml_nbytes(gs.in_rec), stream);
         need(h.sync(h.event) == 0, "gdn input handoff");
+        Q6_MARK(gdn_input_handoff_ms);
 
         // Run g1: hc_attn.mix + GDN + hc_attn.combine + hc_ffn.mix + router
         need(ggml_backend_graph_compute(b->a->s->backend, gs.g1) == GGML_STATUS_SUCCESS,
              "q6 gdn g1 failed");
 
-        b->run_moe_tail(gs, experts, batch, stats);
+        Q6_MARK(gdn_g1_ms);
+        Q6_TAIL(false);
+        Q6_START;
         // Commit history only after the entire layer succeeds.
         h.enqueue(conv_state, gs.out_conv->data, ggml_nbytes(gs.out_conv), stream);
         h.enqueue(rec_state, gs.out_rec->data, ggml_nbytes(gs.out_rec), stream);
         h.enqueue(hidden_out, gs.out_hidden->data, ggml_nbytes(gs.out_hidden), stream);
+        Q6_MARK(gdn_output_enqueue_ms);
+        Q6_END(gdn);
     });
 }
 
@@ -625,16 +760,23 @@ API int q6_qsa_post_moe_layer(Q6Bank *b, Experts *experts, int layer, int batch,
         need(layer % 4 == 3, "expected QSA layer");
         auto &gs = b->get_qsa_post_moe(layer, batch, *ids);
         auto &h = b->a->handoff;
+        Q6_BEGIN
+        Q6_START;
         need(h.wait(stream, h.event, 0) == 0, "workspace event wait");
         h.enqueue(gs.in_hidden->data, const_cast<float *>(hidden_in), ggml_nbytes(gs.in_hidden), stream);
         h.enqueue(gs.in_y->data, const_cast<float *>(y_qsa), ggml_nbytes(gs.in_y), stream);
         h.enqueue(gs.in_inj->data, const_cast<float *>(inj_attn), ggml_nbytes(gs.in_inj), stream);
         need(h.sync(h.event) == 0, "qsa input handoff");
+        Q6_MARK(qsa_input_handoff_ms);
 
         need(ggml_backend_graph_compute(b->a->s->backend, gs.g1) == GGML_STATUS_SUCCESS,
              "q6 qsa_post g1 failed");
-        b->run_moe_tail(gs, experts, batch, stats);
+        Q6_MARK(qsa_g1_ms);
+        Q6_TAIL(true);
+        Q6_START;
         h.enqueue(hidden_out, gs.out_hidden->data, ggml_nbytes(gs.out_hidden), stream);
+        Q6_MARK(qsa_output_enqueue_ms);
+        Q6_END(qsa);
     });
 }
 
