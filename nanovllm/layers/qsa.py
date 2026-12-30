@@ -3,6 +3,7 @@
 from dataclasses import InitVar, dataclass, field
 from functools import partial
 import math
+import weakref
 from typing import Callable
 
 import torch
@@ -127,6 +128,32 @@ def _packed_linear(linear, x, *, max_batch=128):
     return torch.cat([linear(chunk) for chunk in x.split(max_batch)])
 
 
+def _layout(t):
+    return t.data_ptr(), t.shape, t.stride(), t.dtype
+
+
+@dataclass
+class _DecodeGraph:
+    graph: torch.cuda.CUDAGraph
+    state_ref: weakref.ReferenceType
+    k_ref: weakref.ReferenceType
+    v_ref: weakref.ReferenceType
+    k_layout: tuple
+    v_layout: tuple
+    x_buf: torch.Tensor
+    full_buf: torch.Tensor
+    pos_buf: torch.Tensor
+    q_out: torch.Tensor
+    gate_out: torch.Tensor
+
+    def matches(self, state, full):
+        return (self.state_ref() is state
+                and self.k_ref() is state.k_cache and self.v_ref() is state.v_cache
+                and self.k_layout == _layout(state.k_cache)
+                and self.v_layout == _layout(state.v_cache)
+                and self.full_buf.dtype == full.dtype)
+
+
 @dataclass
 class Qwen4QSA:
     cfg: QSAConfig
@@ -141,6 +168,11 @@ class Qwen4QSA:
     index_q_norm: torch.Tensor
     index_k_norm: torch.Tensor
     rope_cache: InitVar[tuple[torch.Tensor, torch.Tensor] | None] = None
+    cuda_graph_pool: object = field(default=None, repr=False, compare=False)
+    cuda_graph_stream: torch.cuda.Stream | None = field(default=None, repr=False, compare=False)
+    _cuda_graph: _DecodeGraph | None = field(default=None, init=False, repr=False, compare=False)
+    _captures: int = field(default=0, init=False, repr=False, compare=False)
+    _replays: int = field(default=0, init=False, repr=False, compare=False)
     _inv_freq: torch.Tensor = field(init=False, repr=False)
     _cos_cache: torch.Tensor = field(init=False, repr=False)
     _sin_cache: torch.Tensor = field(init=False, repr=False)
@@ -179,7 +211,8 @@ class Qwen4QSA:
 
     @classmethod
     def from_resident(cls, resident, layer=3, *, max_seq_len=1024, kv_dtype=torch.float16,
-                      compact_index_raw: bool = False, rope_cache=None):
+                      compact_index_raw: bool = False, rope_cache=None,
+                      cuda_graph_pool=None, cuda_graph_stream=None):
         if type(layer) is not int or not 0 <= layer < 40 or layer % 4 != 3:
             raise ValueError("Expected a Qwen4 QSA layer (3, 7, ..., 39)")
         cfg = QSAConfig(max_seq_len=max_seq_len, kv_dtype=kv_dtype,
@@ -236,7 +269,7 @@ class Qwen4QSA:
             partial(F.linear, weight=dense("indexer.k_proj", (index_width, hidden))),
             dense("attn_q_norm", (cfg.head_dim,)), dense("attn_k_norm", (cfg.head_dim,)),
             dense("indexer.q_norm", (index_width,)), dense("indexer.k_norm", (index_width,)),
-            rope_cache=rope_cache,
+            rope_cache=rope_cache, cuda_graph_pool=cuda_graph_pool, cuda_graph_stream=cuda_graph_stream,
         )
 
     @staticmethod
@@ -251,6 +284,86 @@ class Qwen4QSA:
         dim = self.cfg.rotary_dim
         rotated = apply_rotary_emb(x[..., :dim], self._cos_cache[positions], self._sin_cache[positions])
         return torch.cat((rotated, x[..., dim:]), dim=-1)
+
+    def _norm_rope_indexed(self, x, weight, pos_buf):
+        x = F.rms_norm(x.float(), (x.size(-1),), weight.float(), self.cfg.eps)
+        dim = self.cfg.rotary_dim
+        rotated = apply_rotary_emb(x[..., :dim], self._cos_cache.index_select(0, pos_buf),
+                                   self._sin_cache.index_select(0, pos_buf))
+        return torch.cat((rotated, x[..., dim:]), dim=-1)
+
+    @property
+    def cuda_graph_captures(self):
+        return self._captures
+
+    @property
+    def cuda_graph_replays(self):
+        return self._replays
+
+    def clear_cuda_graphs(self):
+        """Drop static storage and executable. Counts are cumulative for this layer."""
+        self._cuda_graph = None
+
+    def _capture_decode(self, x, full, state):
+        cfg, device = self.cfg, x.device
+        if self.cuda_graph_pool is None:
+            self.cuda_graph_pool = torch.cuda.graph_pool_handle()
+        if self.cuda_graph_stream is None:
+            self.cuda_graph_stream = torch.cuda.Stream(device=device)
+        capture_stream = self.cuda_graph_stream
+        if capture_stream.device != device or capture_stream == torch.cuda.default_stream(device):
+            raise ValueError("Expected a non-default CUDA capture stream on the QSA device")
+        caller_stream = torch.cuda.current_stream(device)
+        graph = torch.cuda.CUDAGraph()
+        # Static buffers live outside the scratch pool shared by serial layers.
+        x_buf, full_buf = x.clone(), full.clone()
+        pos_buf = torch.empty((1,), dtype=torch.int64, device=device)
+        q_out = torch.empty((1, cfg.num_heads, cfg.head_dim), dtype=torch.float32, device=device)
+        gate_out = torch.empty_like(q_out)
+        shape = (1, cfg.num_kv_heads, cfg.head_dim)
+        kv_width = cfg.num_kv_heads * cfg.head_dim
+
+        def segment(pos, keys, values):
+            q, gate = full_buf.reshape(1, cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
+            q_out.copy_(self._norm_rope_indexed(q, self.attn_q_norm, pos))
+            gate_out.copy_(gate)
+            k = self._project(self.proj_k, x_buf, kv_width).reshape(shape)
+            k = self._norm_rope_indexed(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
+            v = self._project(self.proj_v, x_buf, kv_width).reshape(shape).to(cfg.kv_dtype)
+            keys.index_copy_(0, pos, k)
+            values.index_copy_(0, pos, v)
+
+        capture_stream.wait_stream(caller_stream)
+        try:
+            with torch.cuda.stream(capture_stream):
+                k_dummy = torch.empty(shape, dtype=cfg.kv_dtype, device=device)
+                v_dummy = torch.empty_like(k_dummy)
+                pos_zero = torch.zeros((1,), dtype=torch.int64, device=device)
+                for _ in range(3):
+                    segment(pos_zero, k_dummy, v_dummy)
+            with torch.cuda.graph(graph, pool=self.cuda_graph_pool, stream=capture_stream):
+                with torch.inference_mode(state.k_cache.is_inference() or state.v_cache.is_inference()):
+                    segment(pos_buf, state.k_cache, state.v_cache)
+        finally:
+            caller_stream.wait_stream(capture_stream)
+        return _DecodeGraph(graph, weakref.ref(state), weakref.ref(state.k_cache), weakref.ref(state.v_cache),
+                            _layout(state.k_cache), _layout(state.v_cache),
+                            x_buf, full_buf, pos_buf, q_out, gate_out)
+
+    def _graph_decode(self, x, full, state, start):
+        if self._cuda_graph is None or not self._cuda_graph.matches(state, full):
+            self.clear_cuda_graphs()
+            # Graph bookkeeping and inputs must remain mutable across inference contexts.
+            with torch.cuda.device(x.device), torch.inference_mode(False), torch.no_grad():
+                self._cuda_graph = self._capture_decode(x, full, state)
+            self._captures += 1
+        entry = self._cuda_graph
+        entry.x_buf.copy_(x)
+        entry.full_buf.copy_(full)
+        entry.pos_buf.fill_(start)
+        entry.graph.replay()
+        self._replays += 1
+        return entry.q_out, entry.gate_out
 
     def _pool(self, state, raw, end):
         ratio = self.cfg.compress_ratio
@@ -365,10 +478,11 @@ class Qwen4QSA:
     def forward(self, x, state: QSAState, *, positions=None, return_intermediates=False,
                 fast_path: bool = False, sparse_decode: bool = True, chunked_attn: bool = False,
                 pooled_view: bool = True, fixed_sparse_decode: bool = True,
-                chunked_skip_empty: bool = True):
+                chunked_skip_empty: bool = True, qsa_cuda_graph: bool = False):
         """Append a contiguous chunk and optionally return (output, trace)."""
         cfg = self.cfg
-        if any(type(flag) is not bool for flag in (pooled_view, fixed_sparse_decode, chunked_skip_empty)):
+        if any(type(flag) is not bool for flag in (pooled_view, fixed_sparse_decode,
+                                                    chunked_skip_empty, qsa_cuda_graph)):
             raise ValueError("Expected boolean QSA options")
         if state.cfg != cfg or x.device != state.k_cache.device or x.device != self._inv_freq.device:
             raise ValueError("QSA configuration or device mismatch")
@@ -419,17 +533,21 @@ class Qwen4QSA:
                         scores, top, mask = self._select(index_q, pooled, pos, end)
 
                 full = self._project(self.proj_q, x, cfg.num_heads * 2 * cfg.head_dim)
-                q, gate = full.reshape(len(x), cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
-                q = self._norm_rope(q, self.attn_q_norm, pos)
-                shape = (len(x), cfg.num_kv_heads, cfg.head_dim)
-                kv_width = cfg.num_kv_heads * cfg.head_dim
-                k = self._project(self.proj_k, x, kv_width).reshape(shape)
-                k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
-                v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
-                if use_fast or use_sparse or use_chunked:
-                    # Only the inactive suffix is writable until the output projection succeeds.
-                    state.k_cache[start:end].copy_(k)
-                    state.v_cache[start:end].copy_(v)
+                if (qsa_cuda_graph and x.device.type == "cuda" and len(x) == 1
+                        and (use_fast or use_sparse) and not return_intermediates):
+                    q, gate = self._graph_decode(x, full, state, start)
+                else:
+                    q, gate = full.reshape(len(x), cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
+                    q = self._norm_rope(q, self.attn_q_norm, pos)
+                    shape = (len(x), cfg.num_kv_heads, cfg.head_dim)
+                    kv_width = cfg.num_kv_heads * cfg.head_dim
+                    k = self._project(self.proj_k, x, kv_width).reshape(shape)
+                    k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
+                    v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
+                    if use_fast or use_sparse or use_chunked:
+                        # Only the inactive suffix is writable until the output projection succeeds.
+                        state.k_cache[start:end].copy_(k)
+                        state.v_cache[start:end].copy_(v)
                 if use_chunked:
                     attended = self._chunked_attention(q, state, picked, pos, end,
                                                        chunked_skip_empty=chunked_skip_empty)

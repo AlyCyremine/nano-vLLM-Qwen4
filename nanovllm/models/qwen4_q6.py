@@ -274,6 +274,8 @@ class Qwen4Q6Model(nn.Module):
         self.ple = ple
         self.qsa = qsa
         self.fast_qsa = fast_qsa
+        self.qsa_cuda_graph = False
+        self._cuda_graph_pool = self._cuda_graph_stream = None
         self.fast_dispatch = fast_dispatch
         self.sparse_decode = True
         self.chunked_attn = True
@@ -286,6 +288,16 @@ class Qwen4Q6Model(nn.Module):
         self._gpu_layers = ()
         self._gpu_expert_bytes = 0
         self._expert_slots = {}
+
+    @property
+    def qsa_cuda_graph(self):
+        return self._qsa_cuda_graph
+
+    @qsa_cuda_graph.setter
+    def qsa_cuda_graph(self, value):
+        if type(value) is not bool:
+            raise ValueError("Expected boolean QSA options")
+        self._qsa_cuda_graph = value
 
     @property
     def pooled_view(self):
@@ -350,7 +362,7 @@ class Qwen4Q6Model(nn.Module):
                       compact_index_raw: bool = True, sparse_decode: bool = True,
                       chunked_attn: bool = True, fast_dispatch: bool = True,
                       pooled_view: bool = True, fixed_sparse_decode: bool = True,
-                      chunked_skip_empty: bool = True):
+                      chunked_skip_empty: bool = True, qsa_cuda_graph: bool = False):
         if type(fast_dispatch) is not bool:
             raise TypeError("Expected bool fast_dispatch")
         if not isinstance(resident, Q6Resident) or resident.bank.store is not store:
@@ -362,7 +374,8 @@ class Qwen4Q6Model(nn.Module):
         if type(fast_qsa) is not bool:
             raise ValueError("Expected a boolean fast_qsa")
         if any(type(flag) is not bool for flag in (sparse_decode, compact_index_raw, chunked_attn,
-                                                   pooled_view, fixed_sparse_decode, chunked_skip_empty)):
+                                                   pooled_view, fixed_sparse_decode, chunked_skip_empty,
+                                                   qsa_cuda_graph)):
             raise ValueError("Expected boolean QSA options")
         if (expert_policy in ("static-gpu-layers", "dynamic-cache")
                 and (not isinstance(gpu_expert_backend, Q6Backend) or not gpu_expert_backend.gpu
@@ -384,11 +397,20 @@ class Qwen4Q6Model(nn.Module):
         ple.lookup_fn = lookup_ple
         cfg = QSAConfig(max_seq_len=max_seq_len, kv_dtype=kv_dtype,
                         compact_index_raw=compact_index_raw)
-        rope_cache = Qwen4QSA.build_rope_cache(cfg, resident.bank.backend.device)
+        device = torch.device(resident.bank.backend.device)
+        rope_cache = Qwen4QSA.build_rope_cache(cfg, device)
+        pool = stream = None
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                pool = torch.cuda.graph_pool_handle()
+                stream = torch.cuda.Stream(device=device)
         qsa = {i: Qwen4QSA.from_resident(resident, layer=i, max_seq_len=max_seq_len,
                                         kv_dtype=kv_dtype, compact_index_raw=compact_index_raw,
-                                        rope_cache=rope_cache) for i in _QSA}
+                                        rope_cache=rope_cache, cuda_graph_pool=pool,
+                                        cuda_graph_stream=stream) for i in _QSA}
         model = cls(store, resident.bank, ple, qsa, expert_policy, fast_qsa, fast_dispatch)
+        model._cuda_graph_pool, model._cuda_graph_stream = pool, stream
+        model.qsa_cuda_graph = qsa_cuda_graph
         model.sparse_decode = sparse_decode
         model.chunked_attn = chunked_attn
         model.pooled_view = pooled_view
@@ -419,7 +441,12 @@ class Qwen4Q6Model(nn.Module):
 
     def close(self):
         self._store = self.bank = self.ple = None
+        for layer in self.qsa.values():
+            clear = getattr(layer, "clear_cuda_graphs", None)
+            if clear is not None:
+                clear()
         self.qsa.clear()
+        self._cuda_graph_pool = self._cuda_graph_stream = None
         self.experts.clear()
         self._handles.close()
 
@@ -513,7 +540,7 @@ class Qwen4Q6Model(nn.Module):
         options = dict(fast_path=self.fast_qsa, sparse_decode=self.sparse_decode,
                        chunked_attn=self.chunked_attn, pooled_view=self.pooled_view,
                        fixed_sparse_decode=self.fixed_sparse_decode,
-                       chunked_skip_empty=self.chunked_skip_empty)
+                       chunked_skip_empty=self.chunked_skip_empty, qsa_cuda_graph=self.qsa_cuda_graph)
         # Inspect only overrides. Never retry a TypeError after a stateful forward.
         if getattr(forward, "__func__", None) is _NATIVE_QSA_FORWARD:
             return options
