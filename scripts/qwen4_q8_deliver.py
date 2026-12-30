@@ -18,7 +18,7 @@ import qwen4_cli as cli
 HOST = "127.0.0.1"
 CHAT = "/v1/chat/completions"
 MATH = "Compute 17 * 19. Output only the number."
-BLOCK = "The access code in this block is LUNA-27. Output only the access code."
+BLOCK = "请记住代号 LUNA-27。\n" + "蓝色 红色 绿色。\n" * 16 + "只输出最开始的代号。"
 ZH = "用一句话解释月亮为什么有盈亏变化。"
 LONG = "Explain each of the eight planets of the solar system in detail."
 RECALL = "What access code did I ask you to remember? Output only the code."
