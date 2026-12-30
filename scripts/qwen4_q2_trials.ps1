@@ -2,19 +2,19 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Run,
     [switch]$HeaderOnly,
-    [ValidateSet("q2","trace","decode","q3","control","micro","q4","q5","q6","q7")][string]$Task = "q2",
+    [ValidateSet("q2","trace","decode","q3","control","micro","q4","q5","q6","q7","q8")][string]$Task = "q2",
     [string[]]$ExtraArgs = @()
 )
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
 $root = Split-Path $repo -Parent
-if ($Task -in "q4","q5","q6","q7" -and -not (Test-Path "$root/.venvs/q2-win/Scripts/python.exe")) {
+if ($Task -in "q4","q5","q6","q7","q8" -and -not (Test-Path "$root/.venvs/q2-win/Scripts/python.exe")) {
     $common = git -C $repo rev-parse --path-format=absolute --git-common-dir
     if ($LASTEXITCODE -ne 0) { throw "Cannot locate Deployment" }
     $root = Split-Path (Split-Path $common -Parent) -Parent
 }
 $python = (Resolve-Path "$root/.venvs/q2-win/Scripts/python.exe").Path
-$stage = if ($Task -in "q2","q4","q5","q6","q7") { $Task } else { "q3" }
+$stage = if ($Task -in "q2","q4","q5","q6","q7","q8") { $Task } else { "q3" }
 $folder = Join-Path $root "runs/$stage/$Run"
 if (Test-Path $folder) { throw "Existing run: $folder" }
 New-Item -ItemType Directory -Path $folder | Out-Null
@@ -43,8 +43,9 @@ if ($Task -in "trace","decode") {
     $python = (Resolve-Path "$repo/../runtime/b13735/win/q3_$Task.exe").Path
     $argv = @('../models/Qwen4-35B-A3B/GSQ-RCO-IQ3_XXS-Q8_0/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf',
         '../runs/q1/inputs', "../runs/q3/$Run/trace", 'trace', '8', '248046', '248044')
-} elseif ($Task -in "q6","q7") {
-    $argv = @('-B','-u',"scripts/qwen4_$Task.py",'--out', "$folder/measure") + $ExtraArgs
+} elseif ($Task -in "q6","q7","q8") {
+    $scriptPath = if ($Task -eq "q8") { "scripts/qwen4_q8_deliver.py" } else { "scripts/qwen4_$Task.py" }
+    $argv = @('-B','-u',$scriptPath,'--out', "$folder/measure") + $ExtraArgs
     # Start-Process joins ArgumentList into one Windows command line.
     $argv = @($argv | ForEach-Object {
         '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
