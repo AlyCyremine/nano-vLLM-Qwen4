@@ -182,9 +182,9 @@ powershell -ExecutionPolicy Bypass -File scripts/qwen4_q2_trials.ps1 -Run q8_ver
 ### 3.2 Q8 本机服务三段实机验收（提交 `c66db05`）
 
 - **整体验收指标（`accepted_1230_q8_deliver_v3`）**：总耗时 `54.95 s`，峰值显存 `4,771 MiB`（空闲 `3,129 MiB`），GPU 最高温度 `48°C`。
-- **专项单元测试**：Q8 新增专项单测共 `31` 项全部通过（`test_q8_serve.py` `22` 项 + `test_q8_deliver.py` `9` 项）。
-- **三段启动与验证覆盖**：
-  1. **Boot 1 — Q6 `8192` 冷启动**：通过 `/health`、`/v1/models`、非流式质量题、思考模式（`enable_thinking: true`）`reasoning_content` / `content` 分离与 SSE 流式多轮前缀复用、`max_completion_tokens` 与 400 非法/白名单外参数拦截（超长 / 非零 temperature / 多模态标记 / 未知参数）、客户端断连回滚（强制校验 `request_id` + `499` / `client_disconnected` 日志）、超时恢复（首块前 `HTTP 504` / 流内 `timeout_error` 事件）、单槽排队 + 429 快速拒绝，以及优雅停机（`returncode=0`）。
+- **专项单元测试（31 项）**：Q8 新增专项单测共 `31` 项全部通过（`test_q8_serve.py` `22` 项 + `test_q8_deliver.py` `9` 项），覆盖思考模式（`enable_thinking: true`）`reasoning_content` / `content` 分离与真实分词器多轮前缀复用、`max_completion_tokens` 别名与未知参数 `400` 拒绝、SSE 输出后流内 `timeout_error` 事件、Windows Job Object 强杀回收与断连日志防假阳性。
+- **三段真机实测覆盖（`accepted_1230_q8_deliver_v3`）**：
+  1. **Boot 1 — Q6 `8192` 冷启动**：通过 `/health`、`/v1/models`、非流式质量题（`math` / 冻结 Q1 `block` / `zh`）、SSE 流式两轮前缀复用（`ALPHA-91`）、`400` 非法参数拦截（超长 / 非零 `temperature` / 多模态标记）、客户端断连回滚（强制校验 `request_id` + `499` / `client_disconnected` + `stop_reason=null` 与 `committed_tokens=0`）、首块前超时 `HTTP 504` 恢复、单槽排队 + `429` 快速拒绝，以及优雅停机（`returncode=0`）。
   2. **Boot 2 — Q6 `8192` 离线重启**：运行时配置与 DLL SHA-256 与 Boot 1 **100% 一致**，再次通过质量与 SSE 多轮前缀复用验证并优雅停机（`returncode=0`）。
   3. **Boot 3 — Q5 `1024` 一级回退**：通过回退链路启动、`/health`、质量题与优雅停机（`returncode=0`）。
 - **进程清理与隐私审计**：Windows Job Object（`KILL_ON_JOB_CLOSE`）+ `taskkill /T /F` 保障熔断无残留推理进程；诊断日志全部通过严格白名单与敏感词检查，**零隐私泄露**。

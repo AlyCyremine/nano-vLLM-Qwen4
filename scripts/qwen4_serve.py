@@ -142,7 +142,7 @@ def parse_request(data, args):
     unsupported = data.keys() - {"model", "messages", "max_tokens", "max_completion_tokens",
                                  "stream", "enable_thinking", "ignore_eos", "temperature", "n", "timeout_s"}
     if unsupported:
-        raise ValueError("Unsupported fields: " + ", ".join(sorted(unsupported)))
+        raise ValueError("Unsupported fields: " + ", ".join(json.dumps(k) for k in sorted(unsupported)))
     if data.get("model", MODEL) != MODEL:
         raise ValueError(f"model must be {MODEL}")
     for key in ("stream", "enable_thinking", "ignore_eos"):

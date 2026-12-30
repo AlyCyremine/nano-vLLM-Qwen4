@@ -180,6 +180,8 @@ class Probe:
         for i in range(301):
             health = self.request(f"idle_{i}", path="/health")
             if health["busy"] is False and health["status"] == "ok":
+                check(health["prefix_session"]["committed_tokens"] == 0,
+                      "disconnect committed state")
                 break
             check(monotonic() - start < 30, "disconnect recovery timeout")
             sleep(.1)
@@ -250,7 +252,8 @@ def privacy(path, boot, markers):
             check(isinstance(record, dict) and record, "invalid diagnostic")
             result["records"] += 1
             if (disconnect_id and record.get("request_id") == disconnect_id
-                    and record.get("status") == 499 and record.get("error") == "client_disconnected"):
+                    and record.get("status") == 499 and record.get("error") == "client_disconnected"
+                    and record.get("stop_reason") is None):
                 disconnected = True
     check(result["records"] >= max(2, len(requests)), "missing diagnostics")
     check(not disconnect_id or disconnected, "missing disconnect diagnostic")
