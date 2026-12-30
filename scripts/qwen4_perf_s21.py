@@ -1,4 +1,4 @@
-"""Compare Q6 QSA segmented CUDA graphs or record five hot decode steps."""
+"""Compare Q6 QSA segmented and full short-context CUDA graphs or record five hot decode steps."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes as C
@@ -19,7 +19,11 @@ else:
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--mode", required=True, choices=("ab-short", "ab-long", "boundary", "nsys-capture"))
+    parser.add_argument("--mode", required=True, choices=(
+        "ab-short", "ab-s21b", "ab-long", "boundary", "nsys-capture", "dual-vram-32k"))
+    parser.add_argument("--short-capacity", type=int, default=1024, choices=(1024, 2048, 8192))
+    parser.add_argument("--qsa-cuda-graph-full", action="store_true",
+                        help="Use full short graphs in boundary or graph-enabled nsys-capture")
     parser.add_argument("--out", type=Path, required=True, help="New directory for report.json")
     parser.add_argument("--warmup-pairs", type=int, default=1, help="Warmup ABBA cycles per short case")
     parser.add_argument("--pairs", type=int, default=3, help="Measured ABBA cycles per short case")
@@ -73,11 +77,16 @@ def memory_sample(cuda, read):
     memory.update(nvml_min_free=low, min_free_mib=low / 2**20, headroom_pass=low >= 1280 * 2**20)
 
 
-def counts(model):
+def counts(model, include_full=False):
     if len(model.qsa) != 10:
         raise ValueError("Expected ten QSA layers")
-    return {i: dict(captures=m.cuda_graph_captures, replays=m.cuda_graph_replays)
-            for i, m in model.qsa.items()}
+    rows = {}
+    for i, layer in model.qsa.items():
+        rows[i] = dict(captures=layer.cuda_graph_captures, replays=layer.cuda_graph_replays)
+        if include_full:
+            rows[i].update(full_captures=layer.cuda_graph_full_captures,
+                           full_replays=layer.cuda_graph_full_replays)
+    return rows
 
 
 def stats(steps):
@@ -86,10 +95,13 @@ def stats(steps):
                 mean_ms=average, tok_s=positive("tok_s", 1000 / average))
 
 
-def request(model, state, ids, budget, enabled, *, boundary=False, nvtx=None):
+def request(model, state, ids, budget, enabled, *, boundary=False, nvtx=None, full=None):
     state.reset()
     model.qsa_cuda_graph = enabled
-    before = counts(model)
+    # None preserves the original segmented-only report schema.
+    model.qsa_cuda_graph_full = bool(full)
+    before = counts(model, full is not None)
+    prompt_end = len(ids) + int(boundary)
     seen = 0
     active = False
 
@@ -126,15 +138,27 @@ def request(model, state, ids, budget, enabled, *, boundary=False, nvtx=None):
         positive(f"step {i}", step)
     # A one-row final prefill chunk (including 513 % 128) also runs the graph.
     expected = budget - 1 + (len(ids) % 128 == 1) if enabled else 0
-    after = counts(model)
+    full_expected = 0
+    if enabled and full:
+        threshold = next(iter(model.qsa.values())).cfg.indexer_top_k
+        # Singleton prefill (if present) and decode form a contiguous suffix.
+        last = prompt_end + budget - 1
+        full_expected = max(0, expected - max(0, last - threshold))
+    after = counts(model, full is not None)
     for i, row in after.items():
-        if (row["captures"] != max(before[i]["captures"], int(enabled))
-                or row["replays"] != before[i]["replays"] + expected):
-            raise RuntimeError(f"Unexpected graph counts at {i}: {before[i]} -> {row}, expected +{expected}")
-    if boundary and (state.seq_len != 2054 or any(v["captures"] != int(enabled)
-                                                 or v["replays"] != expected for v in after.values())):
+        target = before[i].copy()
+        for prefix, delta in (("", expected - full_expected), ("full_", full_expected)):
+            if prefix and full is None:
+                continue
+            target[prefix + "captures"] = max(target[prefix + "captures"], int(delta > 0))
+            target[prefix + "replays"] += delta
+        if row != target:
+            raise RuntimeError(f"Unexpected graph counts at {i}: {before[i]} -> {row}, expected {target}")
+    if boundary and (state.seq_len != 2054 or (enabled and full and full_expected != 2)):
         raise RuntimeError("Invalid boundary cursor or graph reuse")
-    return dict(qsa_cuda_graph=enabled, tokens=result["tokens"], boundary_seed=seed,
+    extra = {} if full is None else dict(qsa_cuda_graph_full=full, full_replays_per_layer=full_expected,
+                                         segmented_replays_per_layer=expected - full_expected)
+    return dict(qsa_cuda_graph=enabled, tokens=result["tokens"], boundary_seed=seed, **extra,
                 layers=after, replays_per_layer=expected, total_ms=total,
                 prefill_ms=positive("prefill_ms", result["prefill_ms"]),
                 ttft_ms=positive("first_token_ms", result["first_token_ms"]),
@@ -143,37 +167,64 @@ def request(model, state, ids, budget, enabled, *, boundary=False, nvtx=None):
 
 def run_case(args, model, state, ids, budget, cuda, read, case):
     rows = case["requests"] = []
-    short = args.mode == "ab-short"
+    compare_full = args.mode == "ab-s21b"
+    short = args.mode == "ab-short" or compare_full
     order = "ABBA" if short else "AB"
     warmup, pairs = (args.warmup_pairs, args.pairs) if short else (0, 1)
     for cycle in range(-warmup, pairs):
         for arm in order:
             with memory_sample(cuda, read) as memory:
-                row = request(model, state, ids, budget, arm == "B", boundary=args.mode == "boundary")
+                full = arm == "B" if compare_full or args.qsa_cuda_graph_full else None
+                row = request(model, state, ids, budget, compare_full or arm == "B",
+                              boundary=args.mode == "boundary", full=full)
+                if compare_full and full and row["full_replays_per_layer"] != row["replays_per_layer"]:
+                    raise RuntimeError("Short comparison exceeded full graph capacity")
             row.update(arm=arm, warmup=cycle < 0, cycle=cycle + 1, memory_bytes=memory)
             rows.append(row)
             row["token_matches"] = [a == b for a, b in zip(rows[0]["tokens"], row["tokens"])]
             if not all(row["token_matches"]) or row["boundary_seed"] != rows[0]["boundary_seed"]:
                 raise ValueError(f"Token mismatch in {arm}, cycle {cycle + 1}")
     case.update(exact=True, order=order, prompt_length=len(ids))
+    metrics = ("median_ms", "mean_ms", "tok_s")
+    memory_metrics = ("nvml_sampled_peak", "torch_peak_reserved") if compare_full else ()
     for arm in "AB":
         hot = [r for r in rows if r["arm"] == arm and not r["warmup"]]
         summary = case[arm] = dict(samples=len(hot), **stats([t for r in hot for t in r["decode_step_ms"]]))
+        for key in memory_metrics:
+            summary[key] = max(r["memory_bytes"][key] for r in hot)
         if args.mode == "ab-long":
             summary["step_2_plus"] = stats(hot[0]["decode_step_ms"][2:])
     case["delta_B_minus_A"] = {key: case["B"][key] - case["A"][key]
-                               for key in ("median_ms", "mean_ms", "tok_s")}
+                               for key in metrics + memory_metrics}
 
 
 def run_trials(args, model, state, prompts, budget, cuda, report):
     with patch("nanovllm.models.qwen4_q6.perf_counter", lambda: perf_counter_ns() / 1e9):
         if args.mode == "nsys-capture":
             ids = prompts["513"]
-            report["warmup"] = request(model, state, ids, 16, args.qsa_cuda_graph)
-            report["capture"] = request(model, state, ids, 12, args.qsa_cuda_graph, nvtx=cuda.nvtx)
+            full = args.qsa_cuda_graph_full or None
+            report["warmup"] = request(model, state, ids, 16, args.qsa_cuda_graph, full=full)
+            report["capture"] = request(model, state, ids, 12, args.qsa_cuda_graph, nvtx=cuda.nvtx, full=full)
             return
         cases = report["cases"] = {}
         with nvml_reader() as read:
+            if args.mode == "dual-vram-32k":
+                with memory_sample(cuda, read) as memory:
+                    report["short"] = request(model, state, prompts["513"], 16, True, full=True)
+                    report["long"] = request(model, state, prompts["long"], budget, True, full=True)
+                    if state.seq_len != cli.Q7_MAX_LEN - 1:
+                        raise RuntimeError("Invalid 32K cursor")
+                    if (report["short"]["full_replays_per_layer"] != 16
+                            or report["long"]["full_replays_per_layer"] != 0):
+                        raise RuntimeError("Expected full short and segmented long graphs")
+                    for layer in model.qsa.values():
+                        if (layer._cuda_graph is None or layer._cuda_graph_full is None
+                                or layer._cuda_graph.graph.pool() != model._cuda_graph_pool
+                                or layer._cuda_graph_full.graph.pool() != model._cuda_graph_pool):
+                            raise RuntimeError("Expected both graphs in the shared pool")
+                report.update(memory_bytes=memory, nvml_peak_bytes=memory["nvml_sampled_peak"],
+                              min_free_mib=memory["min_free_mib"], headroom_pass=memory["headroom_pass"])
+                return
             for name, ids in prompts.items():
                 cases[name] = {}
                 run_case(args, model, state, ids, budget, cuda, read, cases[name])
@@ -189,16 +240,21 @@ def engine(args, report):
     settings = q6.config(threads=8, chunk=128)
     path, digest = cli.verify_bridge_binary(args.dll_dir, settings["binary"])
     spec, tok = cli.load_metadata(args.config_dir)
-    if args.mode in ("ab-long", "boundary"):
+    if args.mode == "dual-vram-32k":
+        capacity, budget = cli.Q7_MAX_LEN, args.max_new_tokens
+        prompts = {"513": q6.q5.build_length_prompt(tok, 513),
+                   "long": q7.prompt(tok, capacity - budget, seed=17)["ids"]}
+    elif args.mode in ("ab-long", "boundary"):
         boundary = args.mode == "boundary"
         budget = 8 if boundary else args.max_new_tokens
         length = 2046 if boundary else min(args.length, cli.Q7_MAX_LEN - budget)
         capacity = 8192 if boundary else length + budget
         prompts = {str(length): q7.prompt(tok, length, seed=17)["ids"]}
     else:
-        capacity, budget = 1024, 64 if args.mode == "ab-short" else 16
+        short = args.mode in ("ab-short", "ab-s21b")
+        capacity, budget = args.short_capacity, 64 if short else 16
         prompts = {"513": q6.q5.build_length_prompt(tok, 513)}
-        if args.mode == "ab-short":
+        if short:
             frozen, _ = q6.q5.frozen_cases(args.runs, tok)
             prompts.update({name: frozen[name] for name in ("zh", "code")})
     settings.update(dll_dir=args.dll_dir, max_len=capacity, max_new_tokens=budget)
@@ -231,10 +287,12 @@ def engine(args, report):
 def main(args):
     if args.warmup_pairs < 0 or args.pairs < 1:
         raise ValueError("Expected nonnegative warmup and positive pairs")
-    if args.mode == "ab-long" and not 4 <= args.max_new_tokens < cli.Q7_MAX_LEN - 2048:
+    if args.mode in ("ab-long", "dual-vram-32k") and not 4 <= args.max_new_tokens < cli.Q7_MAX_LEN - 2048:
         raise ValueError("Expected at least three decode steps and a long prompt")
     if args.qsa_cuda_graph and args.mode != "nsys-capture":
         raise ValueError("--qsa-cuda-graph is for nsys-capture only")
+    if args.qsa_cuda_graph_full and not (args.mode == "boundary" or args.qsa_cuda_graph):
+        raise ValueError("--qsa-cuda-graph-full requires boundary or nsys-capture with --qsa-cuda-graph")
     import qwen4_q6 as q6
     root = args.runs.resolve().parent if args.runs else q6.q5.deployment()
     args.runs = args.runs or root / "runs"

@@ -143,14 +143,17 @@ class _DecodeGraph:
     x_buf: torch.Tensor
     full_buf: torch.Tensor
     pos_buf: torch.Tensor
-    q_out: torch.Tensor
-    gate_out: torch.Tensor
+    output: torch.Tensor
+    gate_out: torch.Tensor | None
+    idx: torch.Tensor | None
+    zero: torch.Tensor | None
 
-    def matches(self, state, full):
+    def matches(self, state, x, full):
         return (self.state_ref() is state
                 and self.k_ref() is state.k_cache and self.v_ref() is state.v_cache
                 and self.k_layout == _layout(state.k_cache)
                 and self.v_layout == _layout(state.v_cache)
+                and self.x_buf.dtype == x.dtype
                 and self.full_buf.dtype == full.dtype)
 
 
@@ -173,6 +176,9 @@ class Qwen4QSA:
     _cuda_graph: _DecodeGraph | None = field(default=None, init=False, repr=False, compare=False)
     _captures: int = field(default=0, init=False, repr=False, compare=False)
     _replays: int = field(default=0, init=False, repr=False, compare=False)
+    _cuda_graph_full: _DecodeGraph | None = field(default=None, init=False, repr=False, compare=False)
+    _full_captures: int = field(default=0, init=False, repr=False, compare=False)
+    _full_replays: int = field(default=0, init=False, repr=False, compare=False)
     _inv_freq: torch.Tensor = field(init=False, repr=False)
     _cos_cache: torch.Tensor = field(init=False, repr=False)
     _sin_cache: torch.Tensor = field(init=False, repr=False)
@@ -300,11 +306,21 @@ class Qwen4QSA:
     def cuda_graph_replays(self):
         return self._replays
 
+    @property
+    def cuda_graph_full_captures(self) -> int:
+        return self._full_captures
+
+    @property
+    def cuda_graph_full_replays(self) -> int:
+        return self._full_replays
+
+    # Call clear_cuda_graphs() before rebinding weights referenced by either graph.
     def clear_cuda_graphs(self):
         """Drop static storage and executable. Counts are cumulative for this layer."""
         self._cuda_graph = None
+        self._cuda_graph_full = None
 
-    def _capture_decode(self, x, full, state):
+    def _capture_decode(self, x, full, state, *, include_attention=False):
         cfg, device = self.cfg, x.device
         if self.cuda_graph_pool is None:
             self.cuda_graph_pool = torch.cuda.graph_pool_handle()
@@ -318,29 +334,51 @@ class Qwen4QSA:
         # Static buffers live outside the scratch pool shared by serial layers.
         x_buf, full_buf = x.clone(), full.clone()
         pos_buf = torch.empty((1,), dtype=torch.int64, device=device)
-        q_out = torch.empty((1, cfg.num_heads, cfg.head_dim), dtype=torch.float32, device=device)
-        gate_out = torch.empty_like(q_out)
+        cap = min(cfg.max_seq_len, cfg.indexer_top_k) if include_attention else 1
+        if include_attention:
+            idx = torch.arange(cap, dtype=torch.int64, device=device)
+            zero = torch.zeros((), dtype=cfg.kv_dtype, device=device)
+            output = torch.empty((1, cfg.num_heads * cfg.head_dim), dtype=torch.float32, device=device)
+            gate_out = None
+        else:
+            idx = zero = None
+            output = torch.empty((1, cfg.num_heads, cfg.head_dim), dtype=torch.float32, device=device)
+            gate_out = torch.empty_like(output)
         shape = (1, cfg.num_kv_heads, cfg.head_dim)
         kv_width = cfg.num_kv_heads * cfg.head_dim
 
         def segment(pos, keys, values):
             q, gate = full_buf.reshape(1, cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
-            q_out.copy_(self._norm_rope_indexed(q, self.attn_q_norm, pos))
-            gate_out.copy_(gate)
+            q = self._norm_rope_indexed(q, self.attn_q_norm, pos)
+            if not include_attention:
+                output.copy_(q)
+                gate_out.copy_(gate)
             k = self._project(self.proj_k, x_buf, kv_width).reshape(shape)
             k = self._norm_rope_indexed(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
             v = self._project(self.proj_v, x_buf, kv_width).reshape(shape).to(cfg.kv_dtype)
             keys.index_copy_(0, pos, k)
             values.index_copy_(0, pos, v)
+            if include_attention:
+                valid = idx <= pos
+                # Masked logits alone cannot prevent zero * NaN in the value reduction.
+                keep = valid[:, None, None]
+                keys = torch.where(keep, keys[:cap], zero).float().transpose(0, 1)
+                values = torch.where(keep, values[:cap], zero).float().transpose(0, 1)
+                attended = F.scaled_dot_product_attention(
+                    q.transpose(0, 1), keys, values, attn_mask=valid.view(1, 1, cap),
+                    is_causal=False, enable_gqa=True,
+                ).transpose(0, 1)
+                output.copy_((attended * gate.float().sigmoid()).flatten(1))
 
         capture_stream.wait_stream(caller_stream)
         try:
             with torch.cuda.stream(capture_stream):
-                k_dummy = torch.empty(shape, dtype=cfg.kv_dtype, device=device)
+                k_dummy = torch.empty((cap, *shape[1:]), dtype=cfg.kv_dtype, device=device)
                 v_dummy = torch.empty_like(k_dummy)
                 pos_zero = torch.zeros((1,), dtype=torch.int64, device=device)
                 for _ in range(3):
                     segment(pos_zero, k_dummy, v_dummy)
+                del k_dummy, v_dummy, pos_zero
             with torch.cuda.graph(graph, pool=self.cuda_graph_pool, stream=capture_stream):
                 with torch.inference_mode(state.k_cache.is_inference() or state.v_cache.is_inference()):
                     segment(pos_buf, state.k_cache, state.v_cache)
@@ -348,22 +386,38 @@ class Qwen4QSA:
             caller_stream.wait_stream(capture_stream)
         return _DecodeGraph(graph, weakref.ref(state), weakref.ref(state.k_cache), weakref.ref(state.v_cache),
                             _layout(state.k_cache), _layout(state.v_cache),
-                            x_buf, full_buf, pos_buf, q_out, gate_out)
+                            x_buf, full_buf, pos_buf, output, gate_out, idx, zero)
+
+    @staticmethod
+    def _replay(entry, x, full, start):
+        entry.x_buf.copy_(x)
+        entry.full_buf.copy_(full)
+        entry.pos_buf.fill_(start)
+        entry.graph.replay()
 
     def _graph_decode(self, x, full, state, start):
-        if self._cuda_graph is None or not self._cuda_graph.matches(state, full):
-            self.clear_cuda_graphs()
+        if self._cuda_graph is None or not self._cuda_graph.matches(state, x, full):
+            self._cuda_graph = None
             # Graph bookkeeping and inputs must remain mutable across inference contexts.
             with torch.cuda.device(x.device), torch.inference_mode(False), torch.no_grad():
                 self._cuda_graph = self._capture_decode(x, full, state)
             self._captures += 1
         entry = self._cuda_graph
-        entry.x_buf.copy_(x)
-        entry.full_buf.copy_(full)
-        entry.pos_buf.fill_(start)
-        entry.graph.replay()
+        self._replay(entry, x, full, start)
         self._replays += 1
-        return entry.q_out, entry.gate_out
+        return entry.output, entry.gate_out
+
+    def _graph_decode_full(self, x, full, state, start):
+        if self._cuda_graph_full is None or not self._cuda_graph_full.matches(state, x, full):
+            self._cuda_graph_full = None
+            # Graph bookkeeping and inputs must remain mutable across inference contexts.
+            with torch.cuda.device(x.device), torch.inference_mode(False), torch.no_grad():
+                self._cuda_graph_full = self._capture_decode(x, full, state, include_attention=True)
+            self._full_captures += 1
+        entry = self._cuda_graph_full
+        self._replay(entry, x, full, start)
+        self._full_replays += 1
+        return entry.output
 
     def _pool(self, state, raw, end):
         ratio = self.cfg.compress_ratio
@@ -478,11 +532,12 @@ class Qwen4QSA:
     def forward(self, x, state: QSAState, *, positions=None, return_intermediates=False,
                 fast_path: bool = False, sparse_decode: bool = True, chunked_attn: bool = False,
                 pooled_view: bool = True, fixed_sparse_decode: bool = True,
-                chunked_skip_empty: bool = True, qsa_cuda_graph: bool = False):
+                chunked_skip_empty: bool = True, qsa_cuda_graph: bool = False,
+                qsa_cuda_graph_full: bool = False):
         """Append a contiguous chunk and optionally return (output, trace)."""
         cfg = self.cfg
         if any(type(flag) is not bool for flag in (pooled_view, fixed_sparse_decode,
-                                                    chunked_skip_empty, qsa_cuda_graph)):
+                                                    chunked_skip_empty, qsa_cuda_graph, qsa_cuda_graph_full)):
             raise ValueError("Expected boolean QSA options")
         if state.cfg != cfg or x.device != state.k_cache.device or x.device != self._inv_freq.device:
             raise ValueError("QSA configuration or device mismatch")
@@ -533,48 +588,55 @@ class Qwen4QSA:
                         scores, top, mask = self._select(index_q, pooled, pos, end)
 
                 full = self._project(self.proj_q, x, cfg.num_heads * 2 * cfg.head_dim)
-                if (qsa_cuda_graph and x.device.type == "cuda" and len(x) == 1
-                        and (use_fast or use_sparse) and not return_intermediates):
-                    q, gate = self._graph_decode(x, full, state, start)
+                graph = qsa_cuda_graph and x.device.type == "cuda" and len(x) == 1 and not return_intermediates
+                full_graph = graph and qsa_cuda_graph_full and use_fast
+                if full_graph:
+                    gated = self._graph_decode_full(x, full, state, start)
                 else:
-                    q, gate = full.reshape(len(x), cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
-                    q = self._norm_rope(q, self.attn_q_norm, pos)
-                    shape = (len(x), cfg.num_kv_heads, cfg.head_dim)
-                    kv_width = cfg.num_kv_heads * cfg.head_dim
-                    k = self._project(self.proj_k, x, kv_width).reshape(shape)
-                    k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
-                    v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
-                    if use_fast or use_sparse or use_chunked:
-                        # Only the inactive suffix is writable until the output projection succeeds.
-                        state.k_cache[start:end].copy_(k)
-                        state.v_cache[start:end].copy_(v)
-                if use_chunked:
-                    attended = self._chunked_attention(q, state, picked, pos, end,
-                                                       chunked_skip_empty=chunked_skip_empty)
-                elif use_fast or use_sparse:
-                    rows = selected if use_sparse else slice(end)
-                    keys = state.k_cache[rows].float().transpose(0, 1)
-                    values = state.v_cache[rows].float().transpose(0, 1)
-                    causal = start == 0 and len(x) > 1
-                    mask = None
-                    if start and len(x) > 1:
-                        rows = torch.arange(start, end, device=x.device)
-                        mask = torch.arange(end, device=x.device) <= rows[:, None]
-                    attended = F.scaled_dot_product_attention(
-                        q.transpose(0, 1), keys, values, attn_mask=mask,
-                        is_causal=causal, enable_gqa=True,
-                    ).transpose(0, 1)
-                else:
-                    keys = torch.cat((state.k_cache[:start], k)).float().transpose(0, 1)
-                    values = torch.cat((state.v_cache[:start], v)).float().transpose(0, 1)
-                    # Broadcast each KV head across its contiguous group of query heads.
-                    grouped = q.transpose(0, 1).reshape(cfg.num_kv_heads, -1, len(x), cfg.head_dim)
-                    logits = grouped @ keys[:, None].transpose(-2, -1)
-                    logits.mul_(1 / math.sqrt(cfg.head_dim)).add_(mask)
-                    attended = logits.softmax(dim=-1) @ values[:, None]
-                    attended = attended.reshape(cfg.num_heads, len(x), cfg.head_dim).transpose(0, 1)
-                gated = (attended * gate.float().sigmoid()).flatten(1).contiguous()
+                    if graph and (use_fast or use_sparse):
+                        q, gate = self._graph_decode(x, full, state, start)
+                    else:
+                        q, gate = full.reshape(len(x), cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
+                        q = self._norm_rope(q, self.attn_q_norm, pos)
+                        shape = (len(x), cfg.num_kv_heads, cfg.head_dim)
+                        kv_width = cfg.num_kv_heads * cfg.head_dim
+                        k = self._project(self.proj_k, x, kv_width).reshape(shape)
+                        k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
+                        v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
+                        if use_fast or use_sparse or use_chunked:
+                            # Only the inactive suffix is writable until the output projection succeeds.
+                            state.k_cache[start:end].copy_(k)
+                            state.v_cache[start:end].copy_(v)
+                    if use_chunked:
+                        attended = self._chunked_attention(q, state, picked, pos, end,
+                                                           chunked_skip_empty=chunked_skip_empty)
+                    elif use_fast or use_sparse:
+                        rows = selected if use_sparse else slice(end)
+                        keys = state.k_cache[rows].float().transpose(0, 1)
+                        values = state.v_cache[rows].float().transpose(0, 1)
+                        causal = start == 0 and len(x) > 1
+                        mask = None
+                        if start and len(x) > 1:
+                            rows = torch.arange(start, end, device=x.device)
+                            mask = torch.arange(end, device=x.device) <= rows[:, None]
+                        attended = F.scaled_dot_product_attention(
+                            q.transpose(0, 1), keys, values, attn_mask=mask,
+                            is_causal=causal, enable_gqa=True,
+                        ).transpose(0, 1)
+                    else:
+                        keys = torch.cat((state.k_cache[:start], k)).float().transpose(0, 1)
+                        values = torch.cat((state.v_cache[:start], v)).float().transpose(0, 1)
+                        # Broadcast each KV head across its contiguous group of query heads.
+                        grouped = q.transpose(0, 1).reshape(cfg.num_kv_heads, -1, len(x), cfg.head_dim)
+                        logits = grouped @ keys[:, None].transpose(-2, -1)
+                        logits.mul_(1 / math.sqrt(cfg.head_dim)).add_(mask)
+                        attended = logits.softmax(dim=-1) @ values[:, None]
+                        attended = attended.reshape(cfg.num_heads, len(x), cfg.head_dim).transpose(0, 1)
+                    gated = (attended * gate.float().sigmoid()).flatten(1).contiguous()
                 out = self._project(self.proj_o, gated, cfg.hidden_size)
+                # Replay overwrites gated, including any offset views returned by proj_o.
+                if full_graph and out.untyped_storage().data_ptr() == gated.untyped_storage().data_ptr():
+                    out = out.clone()
 
             if not (use_fast or use_sparse or use_chunked):
                 state.k_cache[start:end].copy_(k)

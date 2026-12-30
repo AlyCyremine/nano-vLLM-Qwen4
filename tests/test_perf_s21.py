@@ -1,4 +1,4 @@
-"""S2.1a segmented graph and benchmark contracts, without full-model weights."""
+"""S2.1a/b segmented and full graph contracts, without full-model weights."""
 from contextlib import ExitStack, nullcontext, redirect_stderr
 from dataclasses import replace
 import gc
@@ -31,6 +31,7 @@ HAS_CUDA = torch.cuda.is_available()
 INVALID = (0, 1, None, "true")
 FLAGS = (False, True)
 GRAPH = dict(fast_path=True, qsa_cuda_graph=True)
+FULL = dict(**GRAPH, qsa_cuda_graph_full=True)
 
 
 class GraphOps(TorchDispatchMode):
@@ -323,6 +324,315 @@ class SegmentTests(TensorTests):
         self.counts(layer, 1, 3)
 
 
+class FullGraphTests(TensorTests):
+    setUp = q7tests.Q7Tests.setUp
+    fixture = q7tests.Q7Tests.fixture
+    live = q7tests.Q7Tests.live
+    identical = SegmentTests.identical
+
+    def both_counts(self, layer, full, segmented=(0, 0)):
+        self.assertEqual((layer.cuda_graph_full_captures, layer.cuda_graph_full_replays), full)
+        self.counts(layer, *segmented)
+
+    def close_output(self, actual, expected):
+        self.assertEqual((actual.dtype, actual.shape), (torch.float32, expected.shape))
+        self.assertLess((actual - expected).abs().max().item(), 1e-5)
+
+    def test_full_validation_precedes_index_and_cache_changes(self):
+        layer, x = self.fixture(indexer_top_k=8, compact_index_raw=True)
+        state = QSAState.zeros(layer.cfg, "cpu")
+        layer(x[:3], state, fast_path=True)
+        saved = state.clone()
+        with patch.object(layer, "proj_index_k", wraps=layer.proj_index_k) as index, \
+                patch.object(layer, "proj_q", wraps=layer.proj_q) as query:
+            for master, bad in product(FLAGS, INVALID):
+                with self.subTest(master=master, bad=bad), self.assertRaisesRegex(ValueError, "bool"):
+                    layer(x[3:4], state, fast_path=True, qsa_cuda_graph=master, qsa_cuda_graph_full=bad)
+                self.identical(state, saved)
+            index.assert_not_called()
+            query.assert_not_called()
+        self.both_counts(layer, (0, 0))
+
+    def test_full_eligibility_and_master_switch(self):
+        for device in q7tests.DEVICES:
+            layer, x = self.fixture(device=device, indexer_top_k=8, compact_index_raw=True)
+            state = QSAState.zeros(layer.cfg, device)
+            ref = state.clone()
+            enabled = int(device == CUDA)
+            off = dict(FULL, qsa_cuda_graph=False)
+            for size, options, full, segmented in (
+                    (1, GRAPH, 0, 1), (1, FULL, 1, 1), (1, off, 1, 1),
+                    (2, FULL, 1, 1), (1, dict(FULL, return_intermediates=True), 1, 1),
+                    (1, dict(FULL, fast_path=False), 1, 1), (1, FULL, 2, 1),
+                    (1, off, 2, 1), (1, dict(FULL, sparse_decode=False), 2, 1), (1, FULL, 2, 2)):
+                with self.subTest(device=device, start=state.seq_len, opts=options):
+                    part = x[state.seq_len:state.seq_len + size]
+                    expected = layer(part, ref, **dict(options, qsa_cuda_graph=False, qsa_cuda_graph_full=False))
+                    actual = layer(part, state, **options)
+                    if options.get("return_intermediates"):
+                        self.assertEqual(actual[1].keys(), expected[1].keys())
+                        for name in expected[1]:
+                            s14.exact(actual[1][name], expected[1][name])
+                        actual, expected = actual[0], expected[0]
+                    self.close_output(actual, expected)
+                    self.identical(state, ref)
+                    self.both_counts(layer, (min(full, enabled), full * enabled), (enabled, segmented * enabled))
+            if not enabled:
+                self.assertIsNone(layer._cuda_graph_full)
+                self.assertIsNone(layer._cuda_graph)
+
+    @unittest.skipUnless(HAS_CUDA, "Synthetic CUDA tensors required")
+    def test_full_capture_scope_warmup_storage_and_gate(self):
+        layer, x = self.fixture(8192, CUDA, torch.float16, compact_index_raw=True)
+        state = QSAState.zeros(layer.cfg, CUDA)
+        state.k_cache.fill_(math.nan)
+        state.v_cache.fill_(math.inf)
+        layer(x[:3], state, fast_path=True)
+        ref = state.clone()
+        caller = torch.cuda.current_stream()
+        projections, attention, dummy, masked, gates = [], [], [], [], []
+        kv = (state.k_cache, state.v_cache)
+        pointers = {buf.data_ptr() for buf in kv}
+        sdpa = torch.nn.functional.scaled_dot_product_attention
+        replay = torch.cuda.CUDAGraph.replay
+
+        class Inspect(GraphOps):
+            def __torch_dispatch__(mode, func, types, args=(), kwargs=None):
+                name = func._schema.name
+                if torch.cuda.is_current_stream_capturing():
+                    # SDPA may also lower its boolean mask to a float bias via where.
+                    if name == "aten::where" and args[1].data_ptr() in pointers:
+                        masked.append((args[1].data_ptr(), args[1].dtype, args[2].shape))
+                    if name == "aten::sigmoid":
+                        gates.append((args[0].shape, args[0].stride(), args[0].storage_offset()))
+                elif torch.cuda.current_stream() == layer.cuda_graph_stream:
+                    for arg in args:
+                        if torch.is_tensor(arg):
+                            self.assertNotIn(arg.data_ptr(), pointers)
+                    if name == "aten::index_copy_":
+                        dummy.append(weakref.ref(args[0]))
+                return super().__torch_dispatch__(func, types, args, kwargs)
+
+        def project(key, fn):
+            def run(t):
+                capturing = torch.cuda.is_current_stream_capturing()
+                projections.append((key, torch.cuda.current_stream(), capturing, state.seq_len))
+                if capturing:
+                    self.assertTrue(dummy and all(ref() is None for ref in dummy))
+                return fn(t)
+            return run
+
+        def observe(q, k, v, **options):
+            if torch.cuda.is_current_stream_capturing():
+                mask = options["attn_mask"]
+                attention.append((q.shape, k.shape, v.shape, q.dtype, k.dtype, v.dtype,
+                                  mask.shape, mask.dtype, mask.device, options["enable_gqa"], options["is_causal"]))
+            return sdpa(q, k, v, **options)
+
+        def first_replay(graph):
+            self.assertEqual(state.seq_len, 3)
+            for key in ("k_cache", "v_cache", "indexer_k_raw"):
+                s14.exact(getattr(state, key), getattr(ref, key))
+            return replay(graph)
+
+        ops = Inspect()
+        with ExitStack() as stack:
+            for key in ("proj_index_k", "proj_index_q", "proj_q", "proj_k", "proj_v", "proj_o"):
+                stack.enter_context(patch.object(layer, key, project(key, getattr(layer, key))))
+            stack.enter_context(patch.object(torch.nn.functional, "scaled_dot_product_attention", observe))
+            with patch.object(torch.cuda.CUDAGraph, "replay", first_replay), ops:
+                first = layer(x[3:4], state, **FULL)
+            updates = GraphOps()
+            previous = torch.cuda.get_sync_debug_mode()
+            try:
+                torch.cuda.set_sync_debug_mode("error")
+                with updates:
+                    second = layer(x[4:5], state, **FULL)
+            finally:
+                torch.cuda.set_sync_debug_mode(previous)
+        self.assertEqual([(key, n) for key, stream, cap, n in projections if stream == caller and not cap],
+                         [(key, n) for n in (3, 4) for key in ("proj_index_k", "proj_q", "proj_o")])
+        self.assertEqual([(key, stream, n) for key, stream, cap, n in projections if cap],
+                         [(key, layer.cuda_graph_stream, 3) for key in ("proj_k", "proj_v")])
+        self.assertEqual(attention, [((4, 1, 8), (2, 2048, 8), (2, 2048, 8), *([torch.float32] * 3),
+                                      (1, 1, 2048), torch.bool, x.device, True, False)])
+        self.assertCountEqual(masked, [(ptr, torch.float16, ()) for ptr in pointers])
+        self.assertEqual(gates, [((1, 4, 8), (64, 16, 1), 8)])
+        entry = layer._cuda_graph_full
+        pos = entry.pos_buf.data_ptr()
+        self.assertEqual((entry.pos_buf.device, entry.pos_buf.dtype, entry.pos_buf.tolist()),
+                         (x.device, torch.int64, [4]))
+        self.assertCountEqual([op for op in ops.captured if op[0] == "aten::index_copy_"],
+                              [("aten::index_copy_", ptr, 0, pos) for ptr in pointers])
+        self.assertIn(("aten::fill_", pos), updates.updates)
+        for buf in (entry.x_buf, entry.full_buf):
+            self.assertIn(("aten::copy_", buf.data_ptr()), updates.updates)
+        for actual, row in zip((first, second), x[3:5].split(1)):
+            self.close_output(actual, layer(row, ref, fast_path=True))
+        self.identical(state, ref)
+        self.both_counts(layer, (1, 2))
+
+    @unittest.skipUnless(HAS_CUDA, "Synthetic CUDA tensors required")
+    def test_prefix_mask_against_eager_and_segmented_at_both_caps(self):
+        for capacity in (1024, 2048, 8192):
+            with self.subTest(capacity=capacity):
+                layer, x = self.fixture(capacity, CUDA, torch.float16, compact_index_raw=True)
+                cap = min(capacity, 2048)
+                state = QSAState.zeros(layer.cfg, CUDA)
+                for buf in (state.k_cache, state.v_cache):
+                    buf[::2].fill_(math.nan)
+                    buf[1::2].fill_(math.inf)
+                eager, segmented = state.clone(), state.clone()
+                for step, end in enumerate((1, 2, 513, 514, cap - 1, cap), 1):
+                    if state.seq_len < end - 1:
+                        for chunk in x[state.seq_len:end-1].split(128):
+                            for slot in (state, eager, segmented):
+                                layer(chunk, slot, fast_path=True)
+                    token = x[end-1:end].half()
+                    expected = layer(token, eager, fast_path=True)
+                    partial = layer(token, segmented, **GRAPH)
+                    with torch.inference_mode(step % 2 == 1):
+                        actual = layer(token, state, **FULL)
+                    self.close_output(actual, expected)
+                    self.close_output(actual, partial)
+                    self.identical(state, eager)
+                    self.identical(state, segmented)
+                    self.both_counts(layer, (1, step), (1, step))
+                    entry = layer._cuda_graph_full
+                    self.assertEqual((entry.idx.device, entry.idx.dtype, entry.idx.numel()),
+                                     (x.device, torch.int64, cap))
+                    self.assertEqual(entry.pos_buf.item(), end - 1)
+
+    @unittest.skipUnless(HAS_CUDA, "Synthetic CUDA tensors required")
+    def test_prior_output_survives_replay_when_projection_returns_a_view(self):
+        layer, x = self.fixture(1024, CUDA, torch.float16)
+        # A linear selector [0 I 0] can return the middle two heads without allocating.
+        layer.proj_o = lambda gated: gated[:, 8:24]
+        eager = QSAState.zeros(layer.cfg, CUDA)
+        expected = [layer(row, eager, fast_path=True) for row in x[:2].split(1)]
+        for options in (GRAPH, FULL):
+            with self.subTest(options=options):
+                state = QSAState.zeros(layer.cfg, CUDA)
+                first = layer(x[:1], state, **options)
+                self.close_output(first, expected[0])
+                second = layer(x[1:2], state, **options)
+                self.close_output(second, expected[1])
+                self.identical(state, eager)
+                self.close_output(first, expected[0])
+
+    @unittest.skipUnless(HAS_CUDA, "Synthetic CUDA tensors required")
+    def test_two_graphs_cross_2048_then_reset_and_reuse(self):
+        layer, x = self.fixture(8192, CUDA, torch.float16, compact_index_raw=True)
+        state = QSAState.zeros(layer.cfg, CUDA)
+        ref = state.clone()
+        entries = None
+        with patch.object(torch.cuda, "graph_pool_handle", wraps=torch.cuda.graph_pool_handle) as pools:
+            for cycle in range(2):
+                state.reset()
+                ref.reset()
+                if cycle:
+                    self.close_output(layer(x[3000:3001], state, **FULL),
+                                      layer(x[3000:3001], ref, fast_path=True))
+                    self.both_counts(layer, (1, 3), (1, 6))
+                rows = x.roll(17 * cycle, 0)
+                for chunk in rows[state.seq_len:2046].split(128):
+                    layer(chunk, state, **FULL)
+                    layer(chunk, ref, fast_path=True)
+                for end in range(2047, 2055):
+                    token = rows[end-1:end]
+                    self.close_output(layer(token, state, **FULL), layer(token, ref, fast_path=True))
+                    self.assertEqual(state.seq_len, end)
+                    self.identical(state, ref)
+                    self.both_counts(layer, (1, cycle * 3 + min(end - 2046, 2)),
+                                     (int(cycle or end > 2048), cycle * 6 + max(0, end - 2048)))
+                    if cycle == 0 and end == 2047:
+                        stream, pool = layer.cuda_graph_stream, layer.cuda_graph_pool
+                    self.assertIs(layer.cuda_graph_stream, stream)
+                    self.assertIs(layer.cuda_graph_pool, pool)
+                if entries is None:
+                    entries = layer._cuda_graph_full, layer._cuda_graph
+                    self.assertIsNot(entries[0].graph, entries[1].graph)
+                    for entry in entries:
+                        self.assertEqual(entry.graph.pool(), pool)
+                self.assertIs(layer._cuda_graph_full, entries[0])
+                self.assertIs(layer._cuda_graph, entries[1])
+            pools.assert_called_once_with()
+
+    @unittest.skipUnless(HAS_CUDA, "Synthetic CUDA tensors required")
+    def test_full_invalidation_rebinds_both_slots_lazily(self):
+        layer, x = self.fixture(device=CUDA, dtype=torch.float16, indexer_top_k=8, compact_index_raw=True)
+        state = QSAState.zeros(layer.cfg, CUDA)
+        for step, change in enumerate(("initial", "state", "k_cache", "v_cache", "view", "storage", "clear"), 1):
+            with self.subTest(change=change):
+                if change == "state":
+                    state = replace(state)
+                elif change in ("k_cache", "v_cache"):
+                    old = getattr(state, change)
+                    snapshot = old.clone()
+                    setattr(state, change, old.clone())
+                elif change == "view":
+                    state.k_cache = state.k_cache.view_as(state.k_cache)
+                elif change == "storage":
+                    state.v_cache.set_(state.v_cache.clone())
+                elif change == "clear":
+                    layer.clear_cuda_graphs()
+                    self.assertIsNone(layer._cuda_graph_full)
+                    self.assertIsNone(layer._cuda_graph)
+                state.reset()
+                ref = state.clone()
+                for chunk in x[step:step+9].split((1, 7, 1)):
+                    self.close_output(layer(chunk, state, **FULL), layer(chunk, ref, fast_path=True))
+                    self.identical(state, ref)
+                    segment = step - int(state.seq_len <= 8)
+                    self.both_counts(layer, (step, step), (segment, segment))
+                if change in ("k_cache", "v_cache"):
+                    s14.exact(old, snapshot)
+        refs = [weakref.ref(t) for t in (state, state.k_cache, state.v_cache)]
+        del state
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in refs))
+
+    @unittest.skipUnless(HAS_CUDA, "Synthetic CUDA tensors required")
+    def test_failed_full_warmup_capture_and_output_retry(self):
+        for stage in ("warmup", "capture", "output"):
+            with self.subTest(stage=stage):
+                layer, x = self.fixture(device=CUDA, dtype=torch.float16, indexer_top_k=8, compact_index_raw=True)
+                state = QSAState.zeros(layer.cfg, CUDA)
+                layer(x[:6], state, fast_path=True)
+                layer(x[6:7], state, **GRAPH)
+                segment = layer._cuda_graph
+                saved = state.clone()
+                caller = torch.cuda.current_stream()
+                sdpa = torch.nn.functional.scaled_dot_product_attention
+
+                def fail_after_attention(*args, **kwargs):
+                    out = sdpa(*args, **kwargs)
+                    if torch.cuda.is_current_stream_capturing() == (stage == "capture"):
+                        raise RuntimeError("attention interrupted")
+                    return out
+
+                output = stage == "output"
+                fault = (patch.object(layer, "proj_o", q7tests.fail_projection) if output else
+                         patch.object(torch.nn.functional, "scaled_dot_product_attention", fail_after_attention))
+                with fault, self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    layer(x[7:8], state, **FULL)
+                self.assertEqual(torch.cuda.current_stream(), caller)
+                self.assertFalse(torch.cuda.is_current_stream_capturing())
+                self.assertIs(layer._cuda_graph, segment)
+                if output:
+                    self.live(state, saved)
+                    s14.exact(state.indexer_k_pooled, saved.indexer_k_pooled)
+                    s14.exact(state.indexer_k_raw, saved.indexer_k_raw)
+                else:
+                    self.assertIsNone(layer._cuda_graph_full)
+                    self.identical(state, saved)
+                self.both_counts(layer, (int(output), int(output)), (1, 1))
+                for token in x[10:12].split(1):
+                    self.close_output(layer(token, state, **FULL), layer(token, saved, fast_path=True))
+                    self.identical(state, saved)
+                self.both_counts(layer, (1, 1 + int(output)), (1, 2))
+
+
 class ModelTests(TensorTests):
     state_equal = s14.StateChecks.state_equal
 
@@ -481,6 +791,126 @@ class ModelTests(TensorTests):
         self.assertEqual(torch.cuda.memory_reserved(), 0)
 
 
+    def test_full_strict_bool_and_native_or_legacy_options(self):
+        with self.resident("cpu") as model:
+            self.assertIs(model.qsa_cuda_graph_full, False)
+            resident = Mock(spec=engine.Q6Resident, bank=model.bank)
+            cpu = Mock(spec=engine.Q6Backend, gpu=False)
+            for value, bad in product(FLAGS, INVALID):
+                with self.subTest(current=value, invalid=bad):
+                    model.qsa_cuda_graph_full = value
+                    with self.assertRaisesRegex(ValueError, "bool"):
+                        model.qsa_cuda_graph_full = bad
+                    self.assertIs(model.qsa_cuda_graph_full, value)
+                    with self.assertRaisesRegex(ValueError, "bool"):
+                        engine.Qwen4Q6Model.from_resident(model._store, resident, cpu, engine._TOPOLOGY,
+                                                         qsa_cuda_graph_full=bad)
+            resident.live.assert_not_called()
+            with patch.object(engine, "signature", side_effect=AssertionError("native reflection")):
+                options = model._qsa_options(model.qsa[3].forward)
+            self.assertIs(options["qsa_cuda_graph_full"], True)
+            self.assertIs(options["qsa_cuda_graph"], False)
+
+        with patch.multiple(engine, _GDN=(0, 1, 2), _QSA=(3,)), s14.small_model() as model:
+            native = model.qsa[3]
+            model.qsa_cuda_graph = model.qsa_cuda_graph_full = True
+
+            def segmented(x, state, *, fast_path, qsa_cuda_graph):
+                self.assertIs(fast_path, True)
+                self.assertIs(qsa_cuda_graph, True)
+                return native.forward(x, state, fast_path=fast_path, qsa_cuda_graph=qsa_cuda_graph)
+
+            for fast, auto in product(FLAGS, FLAGS):
+                with self.subTest(fast=fast, autospec=auto):
+                    model.fast_dispatch = fast
+                    state, ref = model.new_state(), model.new_state()
+                    expected = model.forward_chunk([2], ref)
+                    fn = create_autospec(segmented, side_effect=segmented) if auto else segmented
+                    with patch.dict(model.qsa, {3: SimpleNamespace(cfg=native.cfg, forward=fn)}):
+                        s14.exact(model.forward_chunk([2], state), expected)
+                    self.state_equal(state, ref)
+                    if auto:
+                        fn.assert_called_once()
+                        self.assertEqual(fn.call_args.kwargs, GRAPH)
+
+    @unittest.skipUnless(HAS_CUDA, "Synthetic CUDA tensors required")
+    def test_full_real_generate_crosses_reduced_boundary_and_rolls_back(self):
+        for fast in FLAGS:
+            with self.subTest(fast=fast), patch.object(engine, "_GDN", (0, 1, 2)), s14.small_model(CUDA) as model:
+                model.fast_dispatch = fast
+                pool, stream = torch.cuda.graph_pool_handle(), torch.cuda.Stream(device=CUDA)
+                for layer in model.qsa.values():
+                    layer.cuda_graph_pool, layer.cuda_graph_stream = pool, stream
+                state = model.new_state()
+                ids = list(range(1, 8))
+                expected = perf.request(model, state, ids, 4, False, full=False)
+                ref = state.clone()
+                for run in (1, 2):
+                    row = perf.request(model, state, ids, 4, True, full=True)
+                    self.assertEqual(row["tokens"], expected["tokens"])
+                    self.state_equal(state, ref)
+                    self.assertEqual(row["layers"], {i: dict(captures=1, replays=2*run, full_captures=1,
+                                                             full_replays=run) for i in range(3, 40, 4)})
+                state = model.new_state()
+                model.prefill(ids, state)
+                saved, version = state.clone(), state._version
+                with patch.object(model.qsa[7], "proj_o", q7tests.fail_projection), \
+                        self.assertRaisesRegex(RuntimeError, "projection interrupted"):
+                    model.forward_chunk([8], state)
+                self.state_equal(state, saved)
+                self.assertEqual(state._version, version)
+                model.qsa_cuda_graph = False
+                expected = model.forward_chunk([9], saved)
+                model.qsa_cuda_graph = True
+                s14.exact(model.forward_chunk([9], state), expected)
+                self.state_equal(state, saved)
+                for i, layer in model.qsa.items():
+                    self.assertEqual((layer.cuda_graph_full_captures, layer.cuda_graph_full_replays),
+                                     (2, 3 + int(i <= 7)))
+                    self.counts(layer, 1, 4)
+
+    @unittest.skipUnless(HAS_CUDA, "Synthetic CUDA tensors required")
+    def test_dual_graph_resident_shared_pool_stream_and_zero_release(self):
+        def exercise():
+            with patch.object(torch.cuda, "graph_pool_handle", wraps=torch.cuda.graph_pool_handle) as pools, \
+                    self.resident(CUDA, qsa_cuda_graph=True, qsa_cuda_graph_full=True) as model:
+                self.assertIs(model.qsa_cuda_graph_full, True)
+                layers = list(model.qsa.values())
+                self.assertEqual(len(layers), 10)
+                slots = [QSAState.zeros(layer.cfg, CUDA) for layer in layers]
+                pool, stream = model._cuda_graph_pool, model._cuda_graph_stream
+                self.assertNotIn(stream, (None, torch.cuda.default_stream(CUDA)))
+                for full in (True, False, True, False):
+                    model.qsa_cuda_graph_full = full
+                    for i, (layer, state) in enumerate(zip(layers, slots)):
+                        token = torch.full((1, 2048), (i + 1) / 2048, device=CUDA)
+                        actual = layer(token, state, **model._qsa_options(layer.forward))
+                        self.assertTrue(actual.isfinite().all())
+                        self.assertIs(layer.cuda_graph_pool, pool)
+                        self.assertIs(layer.cuda_graph_stream, stream)
+                pools.assert_called_once_with()
+                for layer in layers:
+                    self.counts(layer, 1, 2)
+                    self.assertEqual((layer.cuda_graph_full_captures, layer.cuda_graph_full_replays), (1, 2))
+                    self.assertEqual(layer._cuda_graph.graph.pool(), pool)
+                    self.assertEqual(layer._cuda_graph_full.graph.pool(), pool)
+                layers[0].clear_cuda_graphs()
+                self.assertIsNone(layers[0]._cuda_graph)
+                self.assertIsNone(layers[0]._cuda_graph_full)
+            self.assertTrue(all(m._cuda_graph is None and m._cuda_graph_full is None for m in layers))
+            self.assertFalse(model.qsa)
+            self.assertIsNone(model._cuda_graph_pool)
+            self.assertIsNone(model._cuda_graph_stream)
+
+        exercise()
+        gc.collect()
+        torch.cuda.synchronize()
+        torch._C._cuda_clearCublasWorkspaces()
+        torch.cuda.empty_cache()
+        self.assertEqual(torch.cuda.memory_allocated(), 0)
+        self.assertEqual(torch.cuda.memory_reserved(), 0)
+
+
 class TrialState:
     def __init__(self, layers):
         self.qsa = {i: SimpleNamespace(k_cache=SimpleNamespace(shape=(layer.cfg.max_seq_len,)))
@@ -514,6 +944,11 @@ class TrialModel:
         self.logits = weakref.ref(logits)
         return logits
 
+    def record_graph(self, layer, end):
+        if not layer.cuda_graph_replays:
+            layer.cuda_graph_captures += 1
+        layer.cuda_graph_replays += 1
+
     def generate(self, ids, state, *, max_new_tokens, prefill_chunk, ignore_eos, on_token):
         if self.logits is not None and (self.logits() is not None or ids not in ([1], [2])):
             raise AssertionError("Logits retained or wrong seed")
@@ -527,9 +962,7 @@ class TrialModel:
                 state.seq_len += chunk
                 if enabled and chunk == 1:
                     for layer in self.qsa.values():
-                        if not layer.cuda_graph_replays:
-                            layer.cuda_graph_captures += 1
-                        layer.cuda_graph_replays += 1
+                        self.record_graph(layer, state.seq_len)
             if on_token:
                 trace.step = step
                 on_token(token)
@@ -558,6 +991,50 @@ class TrialModel:
                 steps[1] = {"negative": -1., "nan": math.nan, "inf": math.inf}[fault]
             elif fault in ("prefill_ms", "first_token_ms"):
                 result[fault] = math.inf
+        return result
+
+
+class DualTrialModel(TrialModel):
+    """Count actual singleton chunks independently of the script's per-request formula."""
+    def __init__(self, capacity, trace, fault=None):
+        super().__init__(capacity, trace, fault)
+        self._cuda_graph_pool = object()
+        trace.full = []
+        for layer in self.qsa.values():
+            layer.cfg.indexer_top_k = 512 if fault == "overrun" else 2048
+            layer.cuda_graph_full_captures = layer.cuda_graph_full_replays = 0
+            layer._cuda_graph = layer._cuda_graph_full = None
+
+    def record_graph(self, layer, end):
+        pool = self._cuda_graph_pool
+        if self.qsa_cuda_graph_full and end <= layer.cfg.indexer_top_k:
+            if layer._cuda_graph_full is None:
+                layer.cuda_graph_full_captures += 1
+                layer._cuda_graph_full = SimpleNamespace(graph=SimpleNamespace(pool=lambda: pool))
+            layer.cuda_graph_full_replays += 1
+        else:
+            super().record_graph(layer, end)
+            if layer._cuda_graph is None:
+                layer._cuda_graph = SimpleNamespace(graph=SimpleNamespace(pool=lambda: pool))
+
+    def generate(self, *args, **kwargs):
+        self.trace.full.append(self.qsa_cuda_graph_full)
+        result = super().generate(*args, **kwargs)
+        if self.qsa_cuda_graph_full:
+            layer = self.qsa[39]
+            if kwargs["max_new_tokens"] == 64 and len(self.trace.calls) > 4:
+                result["decode_step_ms"][2:] = [1.] * 61
+            if self.fault in ("full_captures", "full_replays"):
+                setattr(layer, "cuda_graph_" + self.fault, 0)
+            elif self.fault == "full_token":
+                result["tokens"][-1] += 1
+            elif self.fault == "full_nan":
+                result["decode_step_ms"][0] = math.nan
+            elif layer._cuda_graph is not None:
+                if self.fault == "split_pool":
+                    layer._cuda_graph_full.graph.pool = object
+                elif self.fault == "missing_graph":
+                    layer._cuda_graph = None
         return result
 
 
@@ -607,6 +1084,7 @@ class BenchmarkTests(unittest.TestCase):
 
     def run_script(self, mode, *opts, fault=None, error=None):
         args = self.args(mode, *opts)
+        dual = mode in ("ab-s21b", "dual-vram-32k") or args.qsa_cuda_graph_full
         q6 = q7.q6
         trace = SimpleNamespace(refs=[], calls=[], window=[])
         store, output = SimpleNamespace(leases=0), StringIO()
@@ -614,6 +1092,9 @@ class BenchmarkTests(unittest.TestCase):
         cuda = Mock()
         cuda.max_memory_allocated.return_value = 100
         cuda.max_memory_reserved.return_value = 200
+        if mode == "ab-s21b":
+            cuda.max_memory_reserved.side_effect = lambda: 900 if len(trace.calls) <= 4 else (
+                250 if trace.full[-1] else 200)
         cuda.nvtx.range_push.side_effect = lambda name: trace.window.append((name, trace.step))
         cuda.nvtx.range_pop.side_effect = lambda: trace.window.append(("pop", trace.step))
 
@@ -624,7 +1105,7 @@ class BenchmarkTests(unittest.TestCase):
             options.dll_sha256 = "changed" if fault == "digest" else s14.SHA
             weights.leases = 40
             stack.callback(setattr, weights, "leases", 0)
-            model = TrialModel(max_len, trace, fault)
+            model = (DualTrialModel if dual else TrialModel)(max_len, trace, fault)
             trace.refs.append(weakref.ref(model))
             backends = [SimpleNamespace(children=set(), arena=True) for _ in range(2)]
             for backend in backends:
@@ -686,6 +1167,12 @@ class BenchmarkTests(unittest.TestCase):
         if error:
             self.assertEqual(report["status"], "FAIL")
             self.assertRegex(report["error"], error[1])
+        elif mode == "dual-vram-32k":
+            self.assertEqual(report["status"], "HEADROOM_MISSED" if fault == "low" else "PASS")
+            self.assertEqual(report["min_free_mib"], 1279 if fault == "low" else 1280)
+            self.assertIs(report["headroom_pass"], fault != "low")
+            self.assertEqual(report["nvml_peak_bytes"], report["memory_bytes"]["nvml_sampled_peak"])
+            self.assertEqual(report["memory_bytes"]["torch_peak_reserved"], 200)
         else:
             self.assertEqual(report["status"], "HEADROOM_MISSED" if fault == "low" else "PASS")
             if mode != "nsys-capture":
@@ -773,3 +1260,130 @@ class BenchmarkTests(unittest.TestCase):
                 self.run_script("boundary", fault=fault, error=(kind, msg))
         with self.assertRaisesRegex(ValueError, "ten QSA"):
             perf.counts(SimpleNamespace(qsa=dict.fromkeys(range(9))))
+
+    def test_full_cli_matrix_and_short_capacity(self):
+        for capacity in ("0", "1023", "4096", "32768", "1.5"):
+            with self.subTest(capacity=capacity), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+                self.args("ab-s21b", "--short-capacity", capacity)
+            self.assertEqual(exc.exception.code, 2)
+        full, master = "--qsa-cuda-graph-full", "--qsa-cuda-graph"
+        for invalid in (("nsys-capture", full), ("ab-s21b", full), ("ab-short", full), ("ab-long", full),
+                        ("dual-vram-32k", full), ("boundary", master, full), ("ab-s21b", master),
+                        ("dual-vram-32k", master), ("dual-vram-32k", "--max-new-tokens", "3"),
+                        ("dual-vram-32k", "--max-new-tokens", "30720"), ("ab-s21b", "--pairs", "0"),
+                        ("ab-s21b", "--warmup-pairs", "-1")):
+            with self.subTest(invalid=invalid), patch.object(perf.cli, "resolve_paths") as resolve, \
+                    self.assertRaises(ValueError):
+                perf.main(self.args(*invalid))
+            resolve.assert_not_called()
+        report, _ = self.run_script("ab-short", "--short-capacity", "2048", "--pairs", "1")
+        self.assertEqual(report["config"]["max_len"], 2048)
+        for row in report["cases"]["513"]["requests"]:
+            for key in ("qsa_cuda_graph_full", "full_replays_per_layer", "segmented_replays_per_layer"):
+                self.assertNotIn(key, row)
+            for layer in row["layers"].values():
+                self.assertEqual(set(layer), {"captures", "replays"})
+
+    def test_ab_s21b_two_graph_arms_exact_counts_and_hot_metrics(self):
+        for capacity in (1024, 2048, 8192):
+            with self.subTest(capacity=capacity):
+                opts = [] if capacity == 1024 else ["--short-capacity", str(capacity)]
+                report, trace = self.run_script("ab-s21b", "--pairs", "1", "--warmup-pairs", "1", *opts)
+                self.assertEqual(report["config"]["max_len"], capacity)
+                self.assertEqual(trace.full, [False, True, True, False] * 6)
+                expected_calls = []
+                totals = dict(A=0, B=0)
+                for name, size in (("513", 513), ("zh", 7), ("code", 128)):
+                    case = report["cases"][name]
+                    self.assertIs(case["exact"], True)
+                    self.assertEqual((case["order"], case["prompt_length"]), ("ABBA", size))
+                    self.assertEqual(len(case["requests"]), 8)
+                    for i, (arm, row) in enumerate(zip("ABBAABBA", case["requests"])):
+                        expected_calls.append((size, 0, 64, 128, True, True))
+                        full = arm == "B"
+                        n = 64 if size == 513 else 63
+                        totals[arm] += n
+                        self.assertEqual((row["arm"], row["cycle"], row["warmup"]), (arm, i // 4, i < 4))
+                        self.assertIs(row["qsa_cuda_graph"], True)
+                        self.assertIs(row["qsa_cuda_graph_full"], full)
+                        self.assertEqual((row["replays_per_layer"], row["full_replays_per_layer"],
+                                          row["segmented_replays_per_layer"]), (n, n * full, n * (not full)))
+                        self.assertEqual(row["layers"], {str(k): dict(
+                            captures=1, replays=totals["A"], full_captures=int(totals["B"] > 0),
+                            full_replays=totals["B"]) for k in range(3, 40, 4)})
+                        self.assertEqual(row["token_matches"], [True] * 64)
+                        self.assertEqual((row["total_ms"], row["prefill_ms"], row["ttft_ms"]), (1000., 8., 9.))
+                    for arm, ms, reserved in (("A", 2., 200), ("B", 1., 250)):
+                        summary = case[arm]
+                        self.assertEqual((summary["samples"], summary["count"], summary["median_ms"]), (2, 126, ms))
+                        self.assertAlmostEqual(summary["mean_ms"], (120 + 61 * ms) / 63)
+                        self.assertAlmostEqual(summary["tok_s"], 63000 / (120 + 61 * ms))
+                        self.assertEqual(summary["torch_peak_reserved"], reserved)
+                        self.assertEqual(summary["nvml_sampled_peak"], 100 * 2**20)
+                    delta = case["delta_B_minus_A"]
+                    self.assertEqual((delta["median_ms"], delta["torch_peak_reserved"], delta["nvml_sampled_peak"]),
+                                     (-1., 50, 0))
+                self.assertEqual(trace.calls, expected_calls)
+
+    def test_boundary_full_and_nsys_window(self):
+        full = "--qsa-cuda-graph-full"
+        report, trace = self.run_script("boundary", full)
+        self.assertEqual(trace.full, [False, True])
+        self.assertEqual(trace.calls, [(1, 2046, 8, 128, True, flag) for flag in FLAGS])
+        self.assertEqual(report["config"]["max_len"], 8192)
+        for i, row in enumerate(report["cases"]["2046"]["requests"]):
+            self.assertEqual(row["boundary_seed"], 2)
+            self.assertEqual((row["full_replays_per_layer"], row["segmented_replays_per_layer"]), (2*i, 6*i))
+            self.assertEqual(row["layers"], {str(k): dict(captures=i, replays=6*i, full_captures=i, full_replays=2*i)
+                                             for k in range(3, 40, 4)})
+        opts = ("--qsa-cuda-graph", full, "--short-capacity", "8192")
+        report, trace = self.run_script("nsys-capture", *opts)
+        self.assertEqual(report["config"]["max_len"], 8192)
+        self.assertEqual(trace.calls, [(513, 0, n, 128, True, True) for n in (16, 12)])
+        self.assertEqual(trace.full, [True, True])
+        self.assertEqual(trace.window, [("capture_window", 4), ("pop", 9)])
+        for key, total in (("warmup", 16), ("capture", 28)):
+            self.assertEqual(report[key]["layers"], {str(k): dict(captures=0, replays=0, full_captures=1,
+                                                                   full_replays=total) for k in range(3, 40, 4)})
+        _, trace = self.run_script("nsys-capture", *opts, fault="interrupt", error=(KeyboardInterrupt, "interrupted"))
+        self.assertEqual(trace.window, [("capture_window", 4), ("pop", 6)])
+
+    def test_dual_vram_32k_graphs_coexist_with_and_without_singleton_prefill(self):
+        for budget, fault in ((32, None), (127, "low")):
+            with self.subTest(budget=budget):
+                report, trace = self.run_script("dual-vram-32k", "--max-new-tokens", str(budget), fault=fault)
+                self.assertEqual(report["config"]["max_len"], 32768)
+                self.assertEqual(trace.calls, [(513, 0, 16, 128, True, True),
+                                               (32768-budget, 0, budget, 128, True, True)])
+                self.assertEqual(trace.full, [True, True])
+                long_replays = 31 if budget == 32 else 127
+                for name, short, long in (("short", 16, 0), ("long", 0, long_replays)):
+                    row = report[name]
+                    self.assertEqual((row["full_replays_per_layer"], row["segmented_replays_per_layer"]),
+                                     (short, long))
+                    self.assertEqual(row["layers"], {str(i): dict(captures=int(long > 0), replays=long,
+                                                                 full_captures=1, full_replays=16)
+                                                     for i in range(3, 40, 4)})
+
+    def test_full_script_invalid_counters_timings_and_release_are_strict_json(self):
+        boundary = ("boundary", "--qsa-cuda-graph-full")
+        for fault in ("captures", "replays", "full_captures", "full_replays"):
+            with self.subTest(fault=fault):
+                self.run_script(*boundary, fault=fault, error=(RuntimeError, "graph counts at 39"))
+        for fault in ("negative", "zero", "inf", "prefill_ms", "first_token_ms"):
+            with self.subTest(fault=fault):
+                self.run_script(*boundary, fault=fault, error=(ValueError, "finite positive"))
+        for mode, fault, kind, message in (
+                (boundary, "cursor", RuntimeError, "boundary cursor"),
+                (boundary, "seed", ValueError, "Token mismatch"),
+                (("ab-s21b",), "overrun", RuntimeError, "exceeded full graph capacity"),
+                (("ab-s21b",), "full_token", ValueError, "Token mismatch"),
+                (("ab-s21b",), "full_nan", ValueError, "finite positive"),
+                (("nsys-capture", "--qsa-cuda-graph", "--qsa-cuda-graph-full"), "short", RuntimeError, "Incomplete"),
+                (("dual-vram-32k",), "split_pool", RuntimeError, "shared pool"),
+                (("dual-vram-32k",), "missing_graph", RuntimeError, "shared pool"),
+                (("dual-vram-32k",), "cursor", RuntimeError, "32K cursor"),
+                (("dual-vram-32k",), "reserved", ValueError, "CUDA memory still reserved"),
+                (("dual-vram-32k",), "leak", ValueError, "Unreleased resources")):
+            with self.subTest(mode=mode, fault=fault):
+                self.run_script(*mode, fault=fault, error=(kind, message))
