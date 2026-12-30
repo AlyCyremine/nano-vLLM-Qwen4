@@ -1,4 +1,5 @@
 """Offline byte-level BPE for the Qwen4 tokenizer-compat metadata."""
+import codecs
 from functools import lru_cache
 from heapq import heappop, heappush
 import json
@@ -123,6 +124,106 @@ def render_messages(messages, *, enable_thinking=False):
     return "".join(parts)
 
 
+class IncrementalUTF8Decoder:
+    def __init__(self, tokenizer, *, skip_special_tokens=True):
+        self._tokenizer = tokenizer
+        self._skip = skip_special_tokens
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._chunks: list[str] = []
+
+    def push(self, token: int) -> str:
+        raw = self._tokenizer.token_bytes(token, skip_special_tokens=self._skip)
+        return self._decode(raw, final=False)
+
+    def flush(self) -> str:
+        return self._decode(b"", final=True)
+
+    def _decode(self, raw, *, final):
+        delta = self._decoder.decode(raw, final=final)
+        if delta:
+            self._chunks.append(delta)
+        return delta
+
+    @property
+    def pending_chars(self):
+        # Finalizing a buffered invalid prefix (e.g. ED A0) can yield more
+        # than one replacement character. Inspect it without consuming it.
+        return len(self._decoder.getstate()[0].decode("utf-8", errors="replace"))
+
+    def text(self) -> str:
+        return "".join(self._chunks)
+
+    def reset(self):
+        self._decoder.reset()
+        self._chunks.clear()
+
+
+class _PrefixDecoder:
+    """Full-prefix reference path and adapter for decode-only tokenizers."""
+    def __init__(self, tokenizer):
+        self._tokenizer = tokenizer
+        self.reset()
+
+    def reset(self):
+        self._ids = []
+        self._text = ""
+        self.pending_chars = 0
+
+    def _literal_replacement(self):
+        # Round-trip the whole suffix: U+FFFD can share a token with
+        # whitespace or another replacement character.
+        encode = getattr(self._tokenizer, "encode", None)
+        if not callable(encode):
+            return False
+        for k in range(1, min(4, len(self._ids)) + 1):
+            tail = self._ids[-k:]
+            try:
+                piece = self._tokenizer.decode(tail, skip_special_tokens=True)
+                if piece.endswith("\ufffd") and list(encode(piece)) == tail:
+                    return True
+            except (ValueError, KeyError, NotImplementedError):
+                continue
+        return False
+
+    def push(self, token):
+        self._ids.append(token)
+        token_bytes = getattr(self._tokenizer, "token_bytes", None)
+        if callable(token_bytes):
+            raw = b"".join(token_bytes(i, skip_special_tokens=True) for i in self._ids)
+            text, consumed = codecs.utf_8_decode(raw, "replace", False)
+            self.pending_chars = len(raw[consumed:].decode("utf-8", errors="replace"))
+        else:
+            full = self._tokenizer.decode(self._ids, skip_special_tokens=True)
+            # Never retract a confirmed character when a skipped special
+            # token leaves the decoded prefix unchanged.
+            if full.endswith("\ufffd") and full != self._text and not self._literal_replacement():
+                text = full[:-1]
+            else:
+                text = full
+            self.pending_chars = len(full) - len(text)
+        return self._update(text)
+
+    def _update(self, text):
+        delta = text[len(self._text):]
+        self._text = text
+        return delta
+
+    def flush(self):
+        return self._update(self._tokenizer.decode(self._ids, skip_special_tokens=True))
+
+    def text(self):
+        return self._text
+
+
+def streaming_decoder(tokenizer, *, incremental_decode=True):
+    if not isinstance(incremental_decode, bool):
+        raise TypeError("incremental_decode must be a bool")
+    factory = getattr(tokenizer, "incremental_decoder", None)
+    if incremental_decode and callable(factory):
+        return factory(skip_special_tokens=True)
+    return _PrefixDecoder(tokenizer)
+
+
 class Qwen4Tokenizer:
     eos_token_ids = (248046, 248044)
     render_chat = staticmethod(render_chat)
@@ -148,6 +249,7 @@ class Qwen4Tokenizer:
             left, right = merge.split(" ") if isinstance(merge, str) else merge
             self._ranks[left, right] = rank
         self._decoder = {index: token for token, index in self.vocab.items()}
+        self._token_bytes_cache: dict[int, bytes] = {}
         self._added = {item["content"]: item["id"] for item in added_tokens}
         self._special = {item["id"] for item in added_tokens if item["special"]}
         self._decoder.update({index: token for token, index in self._added.items()})
@@ -198,13 +300,22 @@ class Qwen4Tokenizer:
                     ids.extend(self._cached_bpe(piece))
         return ids
 
-    def decode(self, token_ids, skip_special_tokens=False):
-        raw = bytearray()
-        for index in token_ids:
-            if skip_special_tokens and index in self._special:
-                continue
+    def token_bytes(self, index: int, *, skip_special_tokens: bool = False) -> bytes:
+        if skip_special_tokens and index in self._special:
+            return b""
+        raw = self._token_bytes_cache.get(index)
+        if raw is None:
             token = self._decoder.get(index)
             if token is None:
                 raise ValueError(f"Unknown token ID {index}")
-            raw.extend(_BYTES[ch] for ch in token)
+            raw = bytes(_BYTES[ch] for ch in token)
+            self._token_bytes_cache[index] = raw
+        return raw
+
+    def incremental_decoder(self, *, skip_special_tokens: bool = True) -> IncrementalUTF8Decoder:
+        return IncrementalUTF8Decoder(self, skip_special_tokens=skip_special_tokens)
+
+    def decode(self, token_ids, skip_special_tokens=False):
+        raw = b"".join(self.token_bytes(i, skip_special_tokens=skip_special_tokens)
+                       for i in token_ids)
         return raw.decode("utf-8", errors="replace")

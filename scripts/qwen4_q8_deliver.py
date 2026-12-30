@@ -24,6 +24,7 @@ ZH = "用一句话解释月亮为什么有盈亏变化。"
 LONG = "Explain each of the eight planets of the solar system in detail."
 RECALL = "What access code did I ask you to remember? Output only the code."
 DIAG_NUMBERS = {"ts", "status", "prompt_tokens", "completion_tokens", "ttft_ms",
+                "queue_ms", "encode_ms", "engine_ttft_ms",
                 "decode_tok_s", "total_ms", "reused_tokens", "prefilled_tokens"}
 DIAG_LABELS = {
     "path": {"/health", "/v1/models", CHAT, "<unknown>"},

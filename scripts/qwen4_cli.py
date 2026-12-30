@@ -8,13 +8,13 @@ import re
 from statistics import median
 import subprocess
 import sys
-from time import perf_counter
+from time import perf_counter, perf_counter_ns
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 from nanovllm.qwen4_config import Qwen4Spec
-from nanovllm.weights.tokenizer import Qwen4Tokenizer, render_chat, render_followup
+from nanovllm.weights.tokenizer import Qwen4Tokenizer, render_chat, render_followup, streaming_decoder
 
 Q7_MAX_LEN = 32768
 VOCAB_SIZE = 248320
@@ -230,43 +230,51 @@ def load_model(stack, store, spec, args, *, max_len=1024, threads=8):
 
 def run_request(model, tokenizer, state, prompt_ids, *, max_new_tokens=64, max_context=1024,
                 prefill_chunk=128, ignore_eos=False, stream=False, cancel=None, on_token=None,
-                enable_thinking=False, session=None):
+                enable_thinking=False, session=None, incremental_decode: bool = True):
     """Measure first visible UTF-8 output, letting an optional session manage the slot."""
+    decoder = streaming_decoder(tokenizer, incremental_decode=incremental_decode)
     if session is None:
         state.reset()
-    emitted = []
-    visible = ""
     first_text_ms = None
-    body_start = None if enable_thinking else 0
+    in_body = not enable_thinking
+    reasoning_chars_left = 0
 
-    def publish(text):
-        nonlocal visible, first_text_ms
-        if first_text_ms is None and body_start is not None and text[body_start:].strip():
-            first_text_ms = (perf_counter() - started) * 1000
+    def publish(delta):
+        nonlocal first_text_ms, reasoning_chars_left
+        if not delta:
+            return
+        if in_body and first_text_ms is None:
+            skipped = min(reasoning_chars_left, len(delta))
+            body = delta[skipped:]
+            reasoning_chars_left -= skipped
+            if body.strip():
+                first_text_ms = (clock_ns() - started_ns) / 1e6
         if stream:
-            sys.stdout.write(text[len(visible):])
+            sys.stdout.write(delta)
             sys.stdout.flush()
-        visible = text
 
     def receive(token):
-        nonlocal body_start
-        emitted.append(token)
-        text = tokenizer.decode(emitted, skip_special_tokens=True)
-        if body_start is None and token == 248069:
-            body_start = len(text)
-        # A token can end halfway through a multibyte character.
-        publish(text.rstrip("\ufffd"))
+        nonlocal in_body, reasoning_chars_left
+        publish(decoder.push(token))
+        if not in_body and token == 248069:
+            # CLI decodes one continuous byte stream. The old body offset
+            # counted all characters from finalizing the reasoning prefix.
+            reasoning_chars_left = getattr(decoder, "pending_chars", 0)
+            in_body = True
         if on_token is not None:
             on_token(token)
 
-    started = perf_counter()
+    # Preserve the legacy clock hook for decode-only callers.
+    clock_ns = (perf_counter_ns if callable(getattr(tokenizer, "incremental_decoder", None))
+                else lambda: round(perf_counter() * 1e9))
+    started_ns = clock_ns()
     options = dict(max_new_tokens=max_new_tokens, max_context=max_context,
                    prefill_chunk=prefill_chunk, stop_token_ids=tokenizer.eos_token_ids,
                    ignore_eos=ignore_eos, cancel=cancel, on_token=receive)
     result = (model.generate(prompt_ids, state, **options) if session is None
               else session.generate(prompt_ids, **options))
-    text = tokenizer.decode(result["tokens"], skip_special_tokens=True)
-    publish(text)
+    publish(decoder.flush())
+    text = decoder.text()
     steps = result["decode_step_ms"]
     result.update(text=text, first_text_ms=first_text_ms, prompt_tokens=len(prompt_ids),
                   max_context=max_context, prefill_chunk=prefill_chunk, max_new_tokens=max_new_tokens,

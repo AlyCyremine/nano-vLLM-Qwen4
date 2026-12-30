@@ -12,20 +12,20 @@ import signal
 import socket
 import sys
 import threading
-from time import monotonic, time
+from time import monotonic, perf_counter_ns, time
 from uuid import uuid4
 
 if __package__:
     from . import qwen4_cli as cli
 else:
     import qwen4_cli as cli
-from nanovllm.weights.tokenizer import render_messages
+from nanovllm.weights.tokenizer import render_messages, streaming_decoder
 
 MODEL = "qwen4-35b-a3b"
 CHAT = "/v1/chat/completions"
 ROUTES = {"/health": "GET", "/v1/models": "GET", CHAT: "POST"}
-STATS = ("ttft_ms", "decode_tok_s", "total_ms", "stop_reason", "prefix_reused",
-         "reused_tokens", "prefilled_tokens")
+STATS = ("queue_ms", "encode_ms", "engine_ttft_ms", "ttft_ms", "decode_tok_s", "total_ms",
+         "stop_reason", "prefix_reused", "reused_tokens", "prefilled_tokens")
 
 
 class _Parser(cli._EngineParser):
@@ -197,13 +197,14 @@ class InferenceService:
                 queue_depth=s.waiting, max_queue=s.max_queue, runtime=self.runtime,
                 prefix_session=prefix)
 
-    def generate(self, ids, limit, data, cancel, publish, metrics, started):
+    def generate(self, ids, limit, data, cancel, publish, metrics, started_ns, *,
+                 incremental_decode: bool = True):
+        gen_start_ns = perf_counter_ns()
+        decoder = streaming_decoder(self.tokenizer, incremental_decode=incremental_decode)
         message = dict(role="assistant", content="")
         field = "content"
         if data.get("enable_thinking"):
             field = "reasoning_content"
-            message[field] = ""
-        segment = []
 
         def receive(token):
             nonlocal field
@@ -211,18 +212,17 @@ class InferenceService:
                 raise CancelledError()
             metrics["completion_tokens"] += 1
             if field == "reasoning_content" and token == 248069:
+                message[field] = decoder.text()
+                decoder.reset()
                 field = "content"
-                segment.clear()
                 return
-            segment.append(token)
-            # Keep incomplete UTF-8 bytes local to this segment.
-            text = self.tokenizer.decode(segment, skip_special_tokens=True).removesuffix("\ufffd")
-            if field == "content" and metrics["ttft_ms"] is None and text.strip():
-                metrics["ttft_ms"] = (monotonic() - started) * 1000
-            previous = len(message[field])
-            if publish and len(text) > previous:
-                publish({field: text[previous:]})
-            message[field] = text
+            delta = decoder.push(token)
+            if field == "content" and metrics["ttft_ms"] is None and delta.strip():
+                now_ns = perf_counter_ns()
+                metrics["ttft_ms"] = (now_ns - started_ns) / 1e6
+                metrics["engine_ttft_ms"] = (now_ns - gen_start_ns) / 1e6
+            if publish and delta:
+                publish({field: delta})
 
         options = dict(max_new_tokens=limit, max_context=self.args.max_len,
                        prefill_chunk=self.args.prefill_chunk, stop_token_ids=self.tokenizer.eos_token_ids,
@@ -232,8 +232,10 @@ class InferenceService:
             result = self.model.generate(ids, self.state, **options)
         else:
             result = self.session.generate(ids, **options)
+        # Never flush partial UTF-8 at a field boundary or generation cutoff.
+        message[field] = decoder.text()
         metrics.update(completion_tokens=len(result["tokens"]), decode_tok_s=result.get("decode_tok_s"),
-                       total_ms=(monotonic() - started) * 1000, stop_reason=result["stop_reason"],
+                       total_ms=(perf_counter_ns() - started_ns) / 1e6, stop_reason=result["stop_reason"],
                        prefix_reused=result.get("prefix_reused", False),
                        reused_tokens=result.get("reused_tokens", 0),
                        prefilled_tokens=result.get("prefilled_tokens", len(ids) if result["tokens"] else 0))
@@ -340,9 +342,13 @@ class ChatHandler(BaseHTTPRequestHandler):
         timer.start()
         try:
             watcher.start()
+            queue_start_ns = perf_counter_ns()
             with service.scheduler.slot(self.cancel):
+                self.metrics["queue_ms"] = (perf_counter_ns() - queue_start_ns) / 1e6
                 try:
+                    enc_start_ns = perf_counter_ns()
                     ids = service.tokenizer.encode(prompt)
+                    self.metrics["encode_ms"] = (perf_counter_ns() - enc_start_ns) / 1e6
                     cli.validate_ids(ids, service.args.max_len)
                 except UnicodeError:
                     raise RequestError(400, "Invalid Unicode text") from None
@@ -352,7 +358,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 if self.cancel.is_set() or monotonic() >= deadline:
                     raise CancelledError()
                 message = service.generate(ids, limit, data, self.cancel, publish if stream else None,
-                                           self.metrics, self.started)
+                                           self.metrics, self.started_ns)
                 # A successful return commits state, even if expiry raced with it.
                 if self.disconnected:
                     raise CancelledError()
@@ -403,6 +409,7 @@ class ChatHandler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         self.started = monotonic()
+        self.started_ns = perf_counter_ns()
         self.service = self.server.service
         self.cancel = threading.Event()
         self.streaming = self.disconnected = self.timed_out = False
@@ -436,7 +443,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             status = 499
             self.metrics["error"] = "client_disconnected"
         finally:
-            self.metrics.update(status=status, total_ms=(monotonic() - self.started) * 1000)
+            self.metrics.update(status=status, total_ms=(perf_counter_ns() - self.started_ns) / 1e6)
             path = self.service.args.diag_log
             if path:
                 try:
