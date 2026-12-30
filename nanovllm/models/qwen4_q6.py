@@ -1,5 +1,6 @@
 """Single-sequence Qwen4 inference with fused Q6 GDN and MoE layers."""
 from contextlib import ExitStack, contextmanager
+from inspect import Parameter, signature
 from time import perf_counter
 
 import torch
@@ -13,12 +14,48 @@ from nanovllm.layers.qwen4_gdn import GDNState
 from nanovllm.models.qwen4_moe import Qwen4FullState, _forced_step, _token_ids
 from nanovllm.models.qwen4_unit import _check_cancel
 from nanovllm.qwen4_config import Qwen4Spec
-from nanovllm.weights.q6_bridge import Q6Backend, Q6ExpertLayer, Q6Resident
+from nanovllm.weights.q6_bridge import Q6Backend, Q6ExpertLayer, Q6PackedBank, Q6Resident
 
 
 _TOPOLOGY = Qwen4Spec(("GDN", "GDN", "GDN", "QSA") * 10, 256, 8, 512, (2,))
 _GDN = tuple(i for i, kind in enumerate(_TOPOLOGY.layers) if kind == "GDN")
 _QSA = tuple(i for i, kind in enumerate(_TOPOLOGY.layers) if kind == "QSA")
+
+
+_FAST_KEYWORDS = {
+    "gdn_moe_layer": ("out", "return_stats"),
+    "qsa_post_moe_layer": ("out", "return_stats"),
+    "hc_mix": ("mixed", "inject"),
+    "head_logits": ("out",),
+}
+_NATIVE_METHODS = {name: getattr(Q6PackedBank, name) for name in _FAST_KEYWORDS}
+
+
+def _can_dispatch(bank):
+    # A spec'd Mock can spoof __class__. E2 and S0 install instance wrappers
+    # that consume stats, so keep their original call contract until unpatched.
+    cls = type(bank)
+    if not issubclass(cls, Q6PackedBank) or getattr(bank, "_handoff_enabled", False):
+        return False
+    tensors = getattr(bank, "ts", None)
+    if not tensors or "output.weight" not in tensors or not vars(bank).keys().isdisjoint(_FAST_KEYWORDS):
+        return False
+    for name, native in _NATIVE_METHODS.items():
+        method = getattr(cls, name)
+        if method is native:
+            continue
+        if cls is Q6PackedBank or hasattr(method, "__wrapped__"):
+            return False
+        # Only opt subclasses in when they explicitly implement the new keywords.
+        try:
+            params = signature(method).parameters
+        except (TypeError, ValueError):
+            return False
+        for key in _FAST_KEYWORDS[name]:
+            if key not in params or params[key].kind not in (Parameter.KEYWORD_ONLY,
+                                                              Parameter.POSITIONAL_OR_KEYWORD):
+                return False
+    return True
 
 
 def _check_chunk(size):
@@ -229,13 +266,14 @@ class PrefixReuseSession:
 
 
 class Qwen4Q6Model(nn.Module):
-    def __init__(self, store, bank, ple, qsa, expert_policy, fast_qsa):
+    def __init__(self, store, bank, ple, qsa, expert_policy, fast_qsa, fast_dispatch: bool = True):
         super().__init__()
         self._store = store
         self.bank = bank
         self.ple = ple
         self.qsa = qsa
         self.fast_qsa = fast_qsa
+        self.fast_dispatch = fast_dispatch
         self.sparse_decode = True
         self.chunked_attn = True
         self._expert_policy = expert_policy
@@ -244,6 +282,16 @@ class Qwen4Q6Model(nn.Module):
         self._gpu_layers = ()
         self._gpu_expert_bytes = 0
         self._expert_slots = {}
+
+    @property
+    def fast_dispatch(self):
+        return self._fast_dispatch
+
+    @fast_dispatch.setter
+    def fast_dispatch(self, value):
+        if type(value) is not bool:
+            raise TypeError("Expected bool fast_dispatch")
+        self._fast_dispatch = value
 
     @property
     def expert_policy(self):
@@ -266,7 +314,9 @@ class Qwen4Q6Model(nn.Module):
                       kv_dtype=torch.float16, expert_policy="static-b", cache_mib=0,
                       gpu_expert_backend=None, fast_qsa=True,
                       compact_index_raw: bool = True, sparse_decode: bool = True,
-                      chunked_attn: bool = True):
+                      chunked_attn: bool = True, fast_dispatch: bool = True):
+        if type(fast_dispatch) is not bool:
+            raise TypeError("Expected bool fast_dispatch")
         if not isinstance(resident, Q6Resident) or resident.bank.store is not store:
             raise ValueError("Expected a Q6Resident for this store")
         if spec != _TOPOLOGY or spec.ple_indices != (1,):
@@ -301,7 +351,7 @@ class Qwen4Q6Model(nn.Module):
         qsa = {i: Qwen4QSA.from_resident(resident, layer=i, max_seq_len=max_seq_len,
                                         kv_dtype=kv_dtype, compact_index_raw=compact_index_raw,
                                         rope_cache=rope_cache) for i in _QSA}
-        model = cls(store, resident.bank, ple, qsa, expert_policy, fast_qsa)
+        model = cls(store, resident.bank, ple, qsa, expert_policy, fast_qsa, fast_dispatch)
         model.sparse_decode = sparse_decode
         model.chunked_attn = chunked_attn
         with ExitStack() as handles:
@@ -406,55 +456,95 @@ class Qwen4Q6Model(nn.Module):
         return self._store.ple_reads, self._store.read_bytes
 
     def _embed(self, chunk):
-        ids = chunk.tolist()
-        raw = bytearray()
-        for offset in range(0, len(ids), 128):
-            raw.extend(self._store.lookup("token_embd.weight", ids[offset:offset + 128]))
-        rows = torch.frombuffer(raw, dtype=torch.bfloat16).reshape(len(ids), -1)
+        if self.fast_dispatch and len(chunk) == 1:
+            tid = int(chunk[0])
+            # lookup returns immutable bytes. Give frombuffer writable storage.
+            raw = bytearray(self._store.lookup("token_embd.weight", [tid]))
+        else:
+            ids = chunk.tolist()
+            raw = bytearray()
+            for offset in range(0, len(ids), 128):
+                raw.extend(self._store.lookup("token_embd.weight", ids[offset:offset + 128]))
+        rows = torch.frombuffer(raw, dtype=torch.bfloat16).reshape(len(chunk), -1)
         embed = rows.to(device=self.ple.device, dtype=torch.float32)
         return hc_init(embed, self.ple.cfg.hc_count)
+
+    def _fast_layers(self, chunk, work, cancel, buffers):
+        bank = self.bank
+        hidden = self._embed(chunk)
+        out = other = mixed = inject = logits = None
+        if buffers is not None and hidden.shape == (1, 4, 2048):
+            out, other, mixed, inject, logits = buffers
+            if hidden is out:
+                out, other = other, out
+        for i, experts in self.experts.items():
+            if cancel is not None:
+                _check_cancel(cancel)
+            if i == 1:
+                hidden = self.ple.forward(chunk, hidden, work.ple[i], check_finite=False)
+            if i in work.gdn:
+                gdn = work.gdn[i]
+                hidden, _ = bank.gdn_moe_layer(i, experts, hidden, gdn.conv_state,
+                                               gdn.recurrent_state, out=out, return_stats=False)
+            else:
+                x, injection = bank.hc_mix(i, hidden, "attn", mixed=mixed, inject=inject)
+                y = self.qsa[i].forward(x, work.qsa[i], fast_path=self.fast_qsa,
+                                        sparse_decode=self.sparse_decode, chunked_attn=self.chunked_attn)
+                hidden, _ = bank.qsa_post_moe_layer(i, experts, hidden, y, injection,
+                                                    out=out, return_stats=False)
+            out, other = other, out
+            if cancel is not None:
+                _check_cancel(cancel)
+        return hidden, logits
 
     def _run(self, ids, work, *, prefill_chunk, compute_logits=True, all_logits=False,
              cancel=None, record_nodes=False, profile=False):
         _check_chunk(prefill_chunk)
         bank = self.bank
-        nodes = {}
+        fast = self.fast_dispatch and not profile and not record_nodes and _can_dispatch(bank)
+        logits_buf = None
+        nodes = {} if record_nodes else None
         if profile:
             reads, size = self._counters()
             trace = _Profile(torch.cuda.current_stream(bank.backend.device))
             measure = trace.measure
-        else:
+        elif not fast:
             def measure(key, fn, *args, **kwargs):
                 return fn(*args, **kwargs)
 
         for offset in range(0, len(ids), prefill_chunk):
-            _check_cancel(cancel)
+            if cancel is not None:
+                _check_cancel(cancel)
             chunk = ids[offset:offset + prefill_chunk]
             # A QSA kernel can write KV before advancing its commit cursor.
             work._dirty_end = work.seq_len + len(chunk)
-            hidden = measure("embed_ms", self._embed, chunk)
-            for i, experts in self.experts.items():
-                _check_cancel(cancel)
-                if i == 1:
-                    hidden = measure("ple_ms", self.ple.forward, chunk, hidden, work.ple[i],
-                                     check_finite=False)
-                if i in work.gdn:
-                    # The caller owns this private state until publication.
-                    gdn = work.gdn[i]
-                    hidden, stats = measure("gdn_moe_ms", bank.gdn_moe_layer, i, experts, hidden,
-                                            gdn.conv_state, gdn.recurrent_state, cancel=None)
-                else:
-                    x, inject = measure("qsa_hc_ms", bank.hc_mix, i, hidden, "attn")
-                    y = measure("qsa_attn_ms", self.qsa[i].forward, x, work.qsa[i],
-                                fast_path=self.fast_qsa, sparse_decode=self.sparse_decode,
-                                chunked_attn=self.chunked_attn)
-                    hidden, stats = measure("qsa_post_moe_ms", bank.qsa_post_moe_layer, i,
-                                            experts, hidden, y, inject, cancel=None)
-                _check_cancel(cancel)
-                if profile:
-                    trace.stats.append(stats)
-                if record_nodes:
-                    nodes.setdefault(f"l_last-{i}", []).append(hidden)
+            if fast:
+                buffers = getattr(work, "_decode_buffers", None) if len(chunk) == 1 else None
+                hidden, logits_buf = self._fast_layers(chunk, work, cancel, buffers)
+            else:
+                hidden = measure("embed_ms", self._embed, chunk)
+                for i, experts in self.experts.items():
+                    _check_cancel(cancel)
+                    if i == 1:
+                        hidden = measure("ple_ms", self.ple.forward, chunk, hidden, work.ple[i],
+                                         check_finite=False)
+                    if i in work.gdn:
+                        # The caller owns this private state until publication.
+                        gdn = work.gdn[i]
+                        hidden, stats = measure("gdn_moe_ms", bank.gdn_moe_layer, i, experts, hidden,
+                                                gdn.conv_state, gdn.recurrent_state, cancel=None)
+                    else:
+                        x, inject = measure("qsa_hc_ms", bank.hc_mix, i, hidden, "attn")
+                        y = measure("qsa_attn_ms", self.qsa[i].forward, x, work.qsa[i],
+                                    fast_path=self.fast_qsa, sparse_decode=self.sparse_decode,
+                                    chunked_attn=self.chunked_attn)
+                        hidden, stats = measure("qsa_post_moe_ms", bank.qsa_post_moe_layer, i,
+                                                experts, hidden, y, inject, cancel=None)
+                    _check_cancel(cancel)
+                    if profile:
+                        trace.stats.append(stats)
+                    if record_nodes:
+                        nodes.setdefault(f"l_last-{i}", []).append(hidden)
             work.seq_len += len(chunk)
             if any(s.seq_len != work.seq_len for s in work.qsa.values()):
                 raise ValueError("Inconsistent QSA sequence length")
@@ -462,12 +552,19 @@ class Qwen4Q6Model(nn.Module):
         result = hidden
         if compute_logits:
             selected = hidden if all_logits else hidden[-1:]
-            result = measure("head_ms", bank.head_logits, selected)
+            if fast:
+                result = bank.head_logits(selected, out=logits_buf)
+            else:
+                result = measure("head_ms", bank.head_logits, selected)
             if result.ndim != 2 or len(result) != len(selected) or not result.size(1):
                 raise ValueError("Invalid logits")
         # This reduction also completes the stream before querying any event pairs.
         if not torch.isfinite(result).all():
             raise ValueError("Non-finite Qwen4 output")
+        if fast:
+            if cancel is not None:
+                _check_cancel(cancel)
+            return result
         outputs = [result]
         if record_nodes:
             recorded = {name: parts[0] if len(parts) == 1 else torch.cat(parts)
@@ -478,7 +575,8 @@ class Qwen4Q6Model(nn.Module):
         if profile:
             end_reads, end_size = self._counters()
             outputs.append(trace.finish(end_reads - reads, end_size - size))
-        _check_cancel(cancel)
+        if cancel is not None:
+            _check_cancel(cancel)
         return tuple(outputs) if len(outputs) > 1 else result
 
     @torch.no_grad()
@@ -544,10 +642,20 @@ class Qwen4Q6Model(nn.Module):
         if not limit:
             return result
 
-        _check_cancel(cancel)
+        if cancel is not None:
+            _check_cancel(cancel)
         reads, size = self._counters()
         started = perf_counter()
         with self._transaction(state) as work:
+            next_id = None
+            if self.fast_dispatch and not profile and limit > 1:
+                next_id = torch.empty(1, dtype=torch.int64, device="cpu")
+                if _can_dispatch(self.bank):
+                    # Only the transaction owns these buffers. No returned tensor escapes generate.
+                    vocab = self.bank.ts["output.weight"].dims[1]
+                    work._decode_buffers = tuple(
+                        torch.empty(shape, dtype=torch.float32, device=self.bank.backend.device)
+                        for shape in ((1, 4, 2048), (1, 4, 2048), (1, 2048), (1, 4), (1, vocab)))
             step_start = started
             for step in range(limit):
                 output = self._run(ids, work, prefill_chunk=prefill_chunk, cancel=cancel, profile=profile)
@@ -569,7 +677,8 @@ class Qwen4Q6Model(nn.Module):
                     result["first_token_ms"] = elapsed
                 else:
                     result["decode_step_ms"].append(elapsed)
-                _check_cancel(cancel)
+                if cancel is not None:
+                    _check_cancel(cancel)
                 result["tokens"].append(token)
                 if on_token is not None:
                     on_token(token)
@@ -577,7 +686,11 @@ class Qwen4Q6Model(nn.Module):
                     result["stop_reason"] = "eos"
                     result["early_eos"] = step + 1 < limit
                     break
-                ids = torch.tensor([token], dtype=torch.int64)
+                if next_id is None:
+                    ids = torch.tensor([token], dtype=torch.int64)
+                else:
+                    next_id[0] = token
+                    ids = next_id
                 step_start = perf_counter()
 
             steps = result["decode_step_ms"]
@@ -585,5 +698,6 @@ class Qwen4Q6Model(nn.Module):
                 result["decode_tok_s"] = 1000 * len(steps) / sum(steps)
             end_reads, end_size = self._counters()
             result.update(ple_reads=end_reads - reads, read_bytes=end_size - size)
-            _check_cancel(cancel)
+            if cancel is not None:
+                _check_cancel(cancel)
         return result

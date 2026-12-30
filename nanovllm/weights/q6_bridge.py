@@ -202,6 +202,8 @@ class Q6PackedBank(Handle):
                 self.qsa_post_ids[layer] = Q6QsaPostIds(*indices(_POST))
             else:
                 self.gdn_ids[layer] = Q6LayerIds(*indices(_HC + _GDN + _POST))
+        self._gdn_id_ptrs = {layer: C.byref(ids) for layer, ids in self.gdn_ids.items()}
+        self._qsa_post_id_ptrs = {layer: C.byref(ids) for layer, ids in self.qsa_post_ids.items()}
         arrays = []
         specs = (Q6Spec * len(self.ts))()
         try:
@@ -249,6 +251,7 @@ class Q6PackedBank(Handle):
         if type(enabled) is not bool:
             raise TypeError("enabled must be a bool")
         self._handoff_call("q6_handoff_enable", int(enabled))
+        self._handoff_enabled = enabled
 
     def reset_handoff_profile(self):
         self._handoff_call("q6_handoff_reset")
@@ -303,7 +306,7 @@ class Q6PackedBank(Handle):
             _cancel(cancel)
             return out
 
-    def hc_mix(self, layer, residual, kind="attn", *, stream=None, cancel=None):
+    def hc_mix(self, layer, residual, kind="attn", *, stream=None, cancel=None, mixed=None, inject=None):
         b = self.backend
         with b.lock:
             self.live()
@@ -311,26 +314,42 @@ class Q6PackedBank(Handle):
             if type(layer) is not int or (layer, kind) not in self.hc_ids:
                 raise ValueError("Invalid HC layer or kind")
             batch = self._batch(residual, 4, 2048)
-            mixed = residual.new_empty((batch, 2048))
-            inject = residual.new_empty((batch, 4))
+            if mixed is None:
+                mixed = residual.new_empty((batch, 2048))
+            else:
+                self._tensor(mixed, (batch, 2048))
+                if _overlap(mixed, residual):
+                    raise ValueError("Overlapping HC buffers")
+            if inject is None:
+                inject = residual.new_empty((batch, 4))
+            else:
+                self._tensor(inject, (batch, 4))
+                if _overlap(inject, residual) or _overlap(inject, mixed):
+                    raise ValueError("Overlapping HC buffers")
             handle = self._stream(stream, residual, mixed, inject)
             b.check(b.lib.q6_hc_mix(self.ptr, *self.hc_ids[layer, kind], batch, residual.data_ptr(),
                                     mixed.data_ptr(), inject.data_ptr(), handle))
             _cancel(cancel)
             return mixed, inject
 
-    def head_logits(self, residual, *, stream=None, cancel=None):
+    def head_logits(self, residual, *, stream=None, cancel=None, out=None):
         b = self.backend
         with b.lock:
             self.live()
             _cancel(cancel)
             batch = self._batch(residual, 4, 2048)
-            logits = residual.new_empty((batch, self.ts["output.weight"].dims[1]))
-            handle = self._stream(stream, residual, logits)
+            shape = (batch, self.ts["output.weight"].dims[1])
+            if out is None:
+                out = residual.new_empty(shape)
+            else:
+                self._tensor(out, shape)
+                if _overlap(out, residual):
+                    raise ValueError("Overlapping head buffers")
+            handle = self._stream(stream, residual, out)
             b.check(b.lib.q6_head_logits(self.ptr, *self.head_ids, batch, residual.data_ptr(),
-                                         logits.data_ptr(), handle))
+                                         out.data_ptr(), handle))
             _cancel(cancel)
-            return logits
+            return out
 
     def _experts(self, experts, layer):
         if (not isinstance(experts, ExpertLayer) or experts.store is not self.store
@@ -352,7 +371,10 @@ class Q6PackedBank(Handle):
             _cancel(cancel)
             return stats.as_dict()
 
-    def gdn_moe_layer(self, layer, experts, hidden, conv_state, rec_state, *, stream=None, cancel=None):
+    def gdn_moe_layer(self, layer, experts, hidden, conv_state, rec_state, *,
+                      stream=None, cancel=None, out=None, return_stats: bool = True):
+        if type(return_stats) is not bool:
+            raise TypeError("Expected bool return_stats")
         b = self.backend
         if not isinstance(experts, ExpertLayer):
             raise TypeError("Expected ExpertLayer")
@@ -368,23 +390,36 @@ class Q6PackedBank(Handle):
             if any(_overlap(a, c) for a, c in ((hidden, conv_state), (hidden, rec_state),
                                                (conv_state, rec_state))):
                 raise ValueError("Overlapping GDN buffers")
-            out = torch.empty_like(hidden)
+            if out is None:
+                out = torch.empty_like(hidden)
+            else:
+                self._tensor(out, hidden.shape)
+                if _overlap(out, hidden) or _overlap(out, conv_state) or _overlap(out, rec_state):
+                    raise ValueError("Overlapping GDN output buffers")
             handle = self._stream(stream, hidden, out, conv_state, rec_state)
             # Cancellation during CPU routing must leave the caller's history intact.
             conv, rec = conv_state, rec_state
             if cancel is not None:
                 conv, rec = conv_state.clone(), rec_state.clone()
-            stats = Stats()
+            stats = Stats() if return_stats else None
+            stats_ptr = C.byref(stats) if return_stats else None
+            ptrs = getattr(self, "_gdn_id_ptrs", None)
+            ids_ptr = ptrs.get(layer) if ptrs is not None else None
+            if ids_ptr is None:
+                ids_ptr = C.byref(self.gdn_ids[layer])
             b.check(b.lib.q6_gdn_moe_layer(self.ptr, experts.ptr, layer, batch,
-                                           C.byref(self.gdn_ids[layer]), hidden.data_ptr(), out.data_ptr(),
-                                           conv.data_ptr(), rec.data_ptr(), handle, C.byref(stats)))
+                                           ids_ptr, hidden.data_ptr(), out.data_ptr(),
+                                           conv.data_ptr(), rec.data_ptr(), handle, stats_ptr))
             if cancel is not None:
                 _cancel(cancel)
                 conv_state.copy_(conv)
                 rec_state.copy_(rec)
-            return out, stats.as_dict()
+            return out, stats.as_dict() if return_stats else None
 
-    def qsa_post_moe_layer(self, layer, experts, hidden, y_qsa, inj_attn, *, stream=None, cancel=None):
+    def qsa_post_moe_layer(self, layer, experts, hidden, y_qsa, inj_attn, *,
+                           stream=None, cancel=None, out=None, return_stats: bool = True):
+        if type(return_stats) is not bool:
+            raise TypeError("Expected bool return_stats")
         b = self.backend
         if not isinstance(experts, ExpertLayer):
             raise TypeError("Expected ExpertLayer")
@@ -397,15 +432,25 @@ class Q6PackedBank(Handle):
             batch = self._batch(hidden, 4, 2048)
             self._tensor(y_qsa, (batch, 2048))
             self._tensor(inj_attn, (batch, 4))
-            out = torch.empty_like(hidden)
+            if out is None:
+                out = torch.empty_like(hidden)
+            else:
+                self._tensor(out, hidden.shape)
+                if _overlap(out, hidden) or _overlap(out, y_qsa) or _overlap(out, inj_attn):
+                    raise ValueError("Overlapping QSA_POST output buffers")
             handle = self._stream(stream, hidden, y_qsa, inj_attn, out)
-            stats = Stats()
+            stats = Stats() if return_stats else None
+            stats_ptr = C.byref(stats) if return_stats else None
+            ptrs = getattr(self, "_qsa_post_id_ptrs", None)
+            ids_ptr = ptrs.get(layer) if ptrs is not None else None
+            if ids_ptr is None:
+                ids_ptr = C.byref(self.qsa_post_ids[layer])
             b.check(b.lib.q6_qsa_post_moe_layer(self.ptr, experts.ptr, layer, batch,
-                                                C.byref(self.qsa_post_ids[layer]), hidden.data_ptr(),
+                                                ids_ptr, hidden.data_ptr(),
                                                 y_qsa.data_ptr(), inj_attn.data_ptr(), out.data_ptr(),
-                                                handle, C.byref(stats)))
+                                                handle, stats_ptr))
             _cancel(cancel)
-            return out, stats.as_dict()
+            return out, stats.as_dict() if return_stats else None
 
 
 class _Dense(Mapping):
