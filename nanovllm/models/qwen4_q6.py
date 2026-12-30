@@ -29,6 +29,7 @@ _FAST_KEYWORDS = {
     "head_logits": ("out",),
 }
 _NATIVE_METHODS = {name: getattr(Q6PackedBank, name) for name in _FAST_KEYWORDS}
+_NATIVE_QSA_FORWARD = Qwen4QSA.forward
 
 
 def _can_dispatch(bank):
@@ -276,12 +277,45 @@ class Qwen4Q6Model(nn.Module):
         self.fast_dispatch = fast_dispatch
         self.sparse_decode = True
         self.chunked_attn = True
+        self.pooled_view = True
+        self.fixed_sparse_decode = True
+        self.chunked_skip_empty = True
         self._expert_policy = expert_policy
         self.experts = {}
         self._handles = ExitStack()
         self._gpu_layers = ()
         self._gpu_expert_bytes = 0
         self._expert_slots = {}
+
+    @property
+    def pooled_view(self):
+        return self._pooled_view
+
+    @pooled_view.setter
+    def pooled_view(self, value):
+        if type(value) is not bool:
+            raise TypeError("Expected bool pooled_view")
+        self._pooled_view = value
+
+    @property
+    def fixed_sparse_decode(self):
+        return self._fixed_sparse_decode
+
+    @fixed_sparse_decode.setter
+    def fixed_sparse_decode(self, value):
+        if type(value) is not bool:
+            raise TypeError("Expected bool fixed_sparse_decode")
+        self._fixed_sparse_decode = value
+
+    @property
+    def chunked_skip_empty(self):
+        return self._chunked_skip_empty
+
+    @chunked_skip_empty.setter
+    def chunked_skip_empty(self, value):
+        if type(value) is not bool:
+            raise TypeError("Expected bool chunked_skip_empty")
+        self._chunked_skip_empty = value
 
     @property
     def fast_dispatch(self):
@@ -314,7 +348,9 @@ class Qwen4Q6Model(nn.Module):
                       kv_dtype=torch.float16, expert_policy="static-b", cache_mib=0,
                       gpu_expert_backend=None, fast_qsa=True,
                       compact_index_raw: bool = True, sparse_decode: bool = True,
-                      chunked_attn: bool = True, fast_dispatch: bool = True):
+                      chunked_attn: bool = True, fast_dispatch: bool = True,
+                      pooled_view: bool = True, fixed_sparse_decode: bool = True,
+                      chunked_skip_empty: bool = True):
         if type(fast_dispatch) is not bool:
             raise TypeError("Expected bool fast_dispatch")
         if not isinstance(resident, Q6Resident) or resident.bank.store is not store:
@@ -325,7 +361,8 @@ class Qwen4Q6Model(nn.Module):
             raise ValueError("Expected a CPU Q6Backend")
         if type(fast_qsa) is not bool:
             raise ValueError("Expected a boolean fast_qsa")
-        if any(type(flag) is not bool for flag in (sparse_decode, compact_index_raw, chunked_attn)):
+        if any(type(flag) is not bool for flag in (sparse_decode, compact_index_raw, chunked_attn,
+                                                   pooled_view, fixed_sparse_decode, chunked_skip_empty)):
             raise ValueError("Expected boolean QSA options")
         if (expert_policy in ("static-gpu-layers", "dynamic-cache")
                 and (not isinstance(gpu_expert_backend, Q6Backend) or not gpu_expert_backend.gpu
@@ -354,6 +391,9 @@ class Qwen4Q6Model(nn.Module):
         model = cls(store, resident.bank, ple, qsa, expert_policy, fast_qsa, fast_dispatch)
         model.sparse_decode = sparse_decode
         model.chunked_attn = chunked_attn
+        model.pooled_view = pooled_view
+        model.fixed_sparse_decode = fixed_sparse_decode
+        model.chunked_skip_empty = chunked_skip_empty
         with ExitStack() as handles:
             for i in range(40):
                 backend = gpu_expert_backend if i in budgets else cpu_backend
@@ -469,6 +509,23 @@ class Qwen4Q6Model(nn.Module):
         embed = rows.to(device=self.ple.device, dtype=torch.float32)
         return hc_init(embed, self.ple.cfg.hc_count)
 
+    def _qsa_options(self, forward):
+        options = dict(fast_path=self.fast_qsa, sparse_decode=self.sparse_decode,
+                       chunked_attn=self.chunked_attn, pooled_view=self.pooled_view,
+                       fixed_sparse_decode=self.fixed_sparse_decode,
+                       chunked_skip_empty=self.chunked_skip_empty)
+        # Inspect only overrides. Never retry a TypeError after a stateful forward.
+        if getattr(forward, "__func__", None) is _NATIVE_QSA_FORWARD:
+            return options
+        try:
+            params = signature(forward).parameters
+        except (TypeError, ValueError):
+            return {key: options[key] for key in ("fast_path", "sparse_decode", "chunked_attn")}
+        if any(p.kind == Parameter.VAR_KEYWORD for p in params.values()):
+            return options
+        return {key: value for key, value in options.items() if key in params
+                and params[key].kind in (Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD)}
+
     def _fast_layers(self, chunk, work, cancel, buffers):
         bank = self.bank
         hidden = self._embed(chunk)
@@ -488,8 +545,8 @@ class Qwen4Q6Model(nn.Module):
                                                gdn.recurrent_state, out=out, return_stats=False)
             else:
                 x, injection = bank.hc_mix(i, hidden, "attn", mixed=mixed, inject=inject)
-                y = self.qsa[i].forward(x, work.qsa[i], fast_path=self.fast_qsa,
-                                        sparse_decode=self.sparse_decode, chunked_attn=self.chunked_attn)
+                forward = self.qsa[i].forward
+                y = forward(x, work.qsa[i], **self._qsa_options(forward))
                 hidden, _ = bank.qsa_post_moe_layer(i, experts, hidden, y, injection,
                                                     out=out, return_stats=False)
             out, other = other, out
@@ -535,9 +592,8 @@ class Qwen4Q6Model(nn.Module):
                                                 gdn.conv_state, gdn.recurrent_state, cancel=None)
                     else:
                         x, inject = measure("qsa_hc_ms", bank.hc_mix, i, hidden, "attn")
-                        y = measure("qsa_attn_ms", self.qsa[i].forward, x, work.qsa[i],
-                                    fast_path=self.fast_qsa, sparse_decode=self.sparse_decode,
-                                    chunked_attn=self.chunked_attn)
+                        forward = self.qsa[i].forward
+                        y = measure("qsa_attn_ms", forward, x, work.qsa[i], **self._qsa_options(forward))
                         hidden, stats = measure("qsa_post_moe_ms", bank.qsa_post_moe_layer, i,
                                                 experts, hidden, y, inject, cancel=None)
                     _check_cancel(cancel)

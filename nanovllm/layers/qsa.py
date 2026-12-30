@@ -94,7 +94,10 @@ class QSAState:
         if (not isinstance(tail, torch.Tensor) or tail.shape != target.shape
                 or tail.dtype != target.dtype or tail.device != target.device):
             raise ValueError("Invalid QSA snapshot tail")
+        old_seq_len = self.seq_len
         target.copy_(tail)
+        ratio = self.cfg.compress_ratio
+        self.indexer_k_pooled[n // ratio:old_seq_len // ratio].zero_()
         self.seq_len, self._index_valid = n, valid
 
     def clone(self):
@@ -162,6 +165,8 @@ class Qwen4QSA:
             if weight.shape != (width,) or weight.device != self.attn_q_norm.device:
                 raise ValueError("Invalid QSA normalization weight shape or device")
         device = self.attn_q_norm.device
+        self._group_offsets = torch.arange(self.cfg.compress_ratio, device=device)
+        self._chunk_stats: list[int] | None = None
         self._inv_freq = self._frequencies(self.cfg, device)
         if rope_cache is None:
             rope_cache = self.build_rope_cache(self.cfg, device)
@@ -263,22 +268,31 @@ class Qwen4QSA:
         new = self._norm_rope(groups.mean(dim=1, keepdim=True), self.index_k_norm, starts)
         return new.squeeze(1), tail
 
-    def _rank(self, query, pooled, positions):
+    def _rank(self, query, pooled, positions, *, all_causal: bool = False):
         ratio = self.cfg.compress_ratio
         scores = (query @ pooled.T).relu_().sum(dim=1) / math.sqrt(self.cfg.indexer_head_dim)
-        blocks = torch.arange(len(pooled), device=query.device)
-        scores.masked_fill_((blocks + 1) * ratio > positions[:, None] + 1, -torch.inf)
+        if not all_causal:
+            blocks = torch.arange(len(pooled), device=query.device)
+            scores.masked_fill_((blocks + 1) * ratio > positions[:, None] + 1, -torch.inf)
         n_top = min(len(pooled), self.cfg.indexer_top_k // ratio)
         # Resolve ties in block order, independent of the number of future pools.
         top = scores.argsort(dim=1, descending=True, stable=True)[:, :n_top]
         return scores, top
 
-    def _decode_indices(self, query, pooled, positions, end):
+    def _decode_indices(self, query, pooled, positions, end, *, fixed: bool = False):
         ratio = self.cfg.compress_ratio
-        scores, top = self._rank(query, pooled, positions)
-        blocks = top[scores.gather(1, top).isfinite()].sort().values
-        offsets = torch.arange(ratio, device=query.device)
-        tokens = (blocks[:, None] * ratio + offsets).flatten()
+        # fixed=True requires positions == [end - 1], guaranteed by forward.
+        # Rechecking the device value here would synchronize each decode step.
+        if (fixed and len(query) == 1 and end > self.cfg.indexer_top_k
+                and len(pooled) == end // ratio and len(pooled) >= self.cfg.indexer_top_k // ratio):
+            _, top = self._rank(query, pooled, positions, all_causal=True)
+            blocks = top[0].sort().values
+        else:
+            scores, top = self._rank(query, pooled, positions)
+            blocks = top[scores.gather(1, top).isfinite()].sort().values
+        tokens = (blocks[:, None] * ratio + self._group_offsets).flatten()
+        if end % ratio == 0:
+            return tokens
         tail = torch.arange(end - end % ratio, end, device=query.device)
         return torch.cat((tokens, tail))
 
@@ -303,7 +317,10 @@ class Qwen4QSA:
         mask = scores.new_full((len(query), end), -torch.inf)
         return scores, top, mask.masked_fill_(selected, 0.0)
 
-    def _chunked_attention(self, q, state, picked, positions, end):
+    def _chunked_attention(self, q, state, picked, positions, end, *, chunked_skip_empty: bool = True):
+        if type(chunked_skip_empty) is not bool:
+            raise ValueError("Expected boolean chunked_skip_empty")
+        stats = self._chunk_stats
         cfg = self.cfg
         # Keep whole groups for custom ratios too (512 rows for Qwen4).
         k_block = max(512 // cfg.compress_ratio, 1) * cfg.compress_ratio
@@ -317,8 +334,13 @@ class Qwen4QSA:
         for begin in range(0, end, k_block):
             stop = min(begin + k_block, end)
             visible = self._visible(picked, positions, begin, stop)
-            if not visible.any():
-                continue
+            if chunked_skip_empty or stats is not None:
+                empty = not visible.any()
+                if stats is not None:
+                    stats[0] += 1
+                    stats[1] += int(empty)
+                if chunked_skip_empty and empty:
+                    continue
             keys = state.k_cache[begin:stop].float().transpose(0, 1)
             values = state.v_cache[begin:stop].float().transpose(0, 1)
             weights = torch.bmm(queries, keys.transpose(1, 2)).mul_(scale)
@@ -341,9 +363,13 @@ class Qwen4QSA:
 
     @torch.no_grad()
     def forward(self, x, state: QSAState, *, positions=None, return_intermediates=False,
-                fast_path: bool = False, sparse_decode: bool = True, chunked_attn: bool = False):
+                fast_path: bool = False, sparse_decode: bool = True, chunked_attn: bool = False,
+                pooled_view: bool = True, fixed_sparse_decode: bool = True,
+                chunked_skip_empty: bool = True):
         """Append a contiguous chunk and optionally return (output, trace)."""
         cfg = self.cfg
+        if any(type(flag) is not bool for flag in (pooled_view, fixed_sparse_decode, chunked_skip_empty)):
+            raise ValueError("Expected boolean QSA options")
         if state.cfg != cfg or x.device != state.k_cache.device or x.device != self._inv_freq.device:
             raise ValueError("QSA configuration or device mismatch")
         if x.ndim != 2 or x.size(1) != cfg.hidden_size or not len(x) or not x.is_floating_point():
@@ -368,76 +394,86 @@ class Qwen4QSA:
             if supplied.dtype not in (torch.int32, torch.int64) or not torch.equal(supplied, pos):
                 raise ValueError("positions must be contiguous and start at state.seq_len")
 
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            x = x.detach().float().contiguous()
-            # A later sparse step needs the complete index history.
-            update_index = not use_fast or cfg.max_seq_len > cfg.indexer_top_k
-            if update_index:
-                raw = self._project(self.proj_index_k, x, cfg.indexer_head_dim).float()
-                first = start // cfg.compress_ratio
-                new_pools, tail = self._pool(state, raw, end)
-            if not use_fast:
-                pooled = torch.cat((state.indexer_k_pooled[:first], new_pools))
-                index_q = self._project(self.proj_index_q, x, cfg.indexer_n_head * cfg.indexer_head_dim)
-                index_q = index_q.reshape(len(x), cfg.indexer_n_head, cfg.indexer_head_dim)
-                index_q = self._norm_rope(index_q, self.index_q_norm, pos)
-                if use_sparse:
-                    selected = self._decode_indices(index_q, pooled, pos, end)
-                elif use_chunked:
-                    _, _, picked = self._pick(index_q, pooled, pos)
-                else:
-                    scores, top, mask = self._select(index_q, pooled, pos, end)
+        first, count = start // cfg.compress_ratio, end // cfg.compress_ratio
+        use_view = pooled_view and not return_intermediates
+        update_index = not use_fast or cfg.max_seq_len > cfg.indexer_top_k
+        try:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                x = x.detach().float().contiguous()
+                if update_index:
+                    raw = self._project(self.proj_index_k, x, cfg.indexer_head_dim).float()
+                    new_pools, tail = self._pool(state, raw, end)
+                    if use_view and count > first:
+                        state.indexer_k_pooled[first:count].copy_(new_pools)
+                if not use_fast:
+                    pooled = (state.indexer_k_pooled[:count] if use_view else
+                              torch.cat((state.indexer_k_pooled[:first], new_pools)))
+                    index_q = self._project(self.proj_index_q, x, cfg.indexer_n_head * cfg.indexer_head_dim)
+                    index_q = index_q.reshape(len(x), cfg.indexer_n_head, cfg.indexer_head_dim)
+                    index_q = self._norm_rope(index_q, self.index_q_norm, pos)
+                    if use_sparse:
+                        selected = self._decode_indices(index_q, pooled, pos, end, fixed=fixed_sparse_decode)
+                    elif use_chunked:
+                        _, _, picked = self._pick(index_q, pooled, pos)
+                    else:
+                        scores, top, mask = self._select(index_q, pooled, pos, end)
 
-            full = self._project(self.proj_q, x, cfg.num_heads * 2 * cfg.head_dim)
-            q, gate = full.reshape(len(x), cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
-            q = self._norm_rope(q, self.attn_q_norm, pos)
-            shape = (len(x), cfg.num_kv_heads, cfg.head_dim)
-            kv_width = cfg.num_kv_heads * cfg.head_dim
-            k = self._project(self.proj_k, x, kv_width).reshape(shape)
-            k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
-            v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
-            if use_fast or use_sparse or use_chunked:
-                # Only the inactive suffix is writable until the output projection succeeds.
+                full = self._project(self.proj_q, x, cfg.num_heads * 2 * cfg.head_dim)
+                q, gate = full.reshape(len(x), cfg.num_heads, 2, cfg.head_dim).unbind(dim=2)
+                q = self._norm_rope(q, self.attn_q_norm, pos)
+                shape = (len(x), cfg.num_kv_heads, cfg.head_dim)
+                kv_width = cfg.num_kv_heads * cfg.head_dim
+                k = self._project(self.proj_k, x, kv_width).reshape(shape)
+                k = self._norm_rope(k, self.attn_k_norm, pos).to(cfg.kv_dtype)
+                v = self._project(self.proj_v, x, kv_width).reshape(shape).to(cfg.kv_dtype)
+                if use_fast or use_sparse or use_chunked:
+                    # Only the inactive suffix is writable until the output projection succeeds.
+                    state.k_cache[start:end].copy_(k)
+                    state.v_cache[start:end].copy_(v)
+                if use_chunked:
+                    attended = self._chunked_attention(q, state, picked, pos, end,
+                                                       chunked_skip_empty=chunked_skip_empty)
+                elif use_fast or use_sparse:
+                    rows = selected if use_sparse else slice(end)
+                    keys = state.k_cache[rows].float().transpose(0, 1)
+                    values = state.v_cache[rows].float().transpose(0, 1)
+                    causal = start == 0 and len(x) > 1
+                    mask = None
+                    if start and len(x) > 1:
+                        rows = torch.arange(start, end, device=x.device)
+                        mask = torch.arange(end, device=x.device) <= rows[:, None]
+                    attended = F.scaled_dot_product_attention(
+                        q.transpose(0, 1), keys, values, attn_mask=mask,
+                        is_causal=causal, enable_gqa=True,
+                    ).transpose(0, 1)
+                else:
+                    keys = torch.cat((state.k_cache[:start], k)).float().transpose(0, 1)
+                    values = torch.cat((state.v_cache[:start], v)).float().transpose(0, 1)
+                    # Broadcast each KV head across its contiguous group of query heads.
+                    grouped = q.transpose(0, 1).reshape(cfg.num_kv_heads, -1, len(x), cfg.head_dim)
+                    logits = grouped @ keys[:, None].transpose(-2, -1)
+                    logits.mul_(1 / math.sqrt(cfg.head_dim)).add_(mask)
+                    attended = logits.softmax(dim=-1) @ values[:, None]
+                    attended = attended.reshape(cfg.num_heads, len(x), cfg.head_dim).transpose(0, 1)
+                gated = (attended * gate.float().sigmoid()).flatten(1).contiguous()
+                out = self._project(self.proj_o, gated, cfg.hidden_size)
+
+            if not (use_fast or use_sparse or use_chunked):
                 state.k_cache[start:end].copy_(k)
                 state.v_cache[start:end].copy_(v)
-            if use_chunked:
-                attended = self._chunked_attention(q, state, picked, pos, end)
-            elif use_fast or use_sparse:
-                rows = selected if use_sparse else slice(end)
-                keys = state.k_cache[rows].float().transpose(0, 1)
-                values = state.v_cache[rows].float().transpose(0, 1)
-                causal = start == 0 and len(x) > 1
-                mask = None
-                if start and len(x) > 1:
-                    rows = torch.arange(start, end, device=x.device)
-                    mask = torch.arange(end, device=x.device) <= rows[:, None]
-                attended = F.scaled_dot_product_attention(
-                    q.transpose(0, 1), keys, values, attn_mask=mask,
-                    is_causal=causal, enable_gqa=True,
-                ).transpose(0, 1)
-            else:
-                keys = torch.cat((state.k_cache[:start], k)).float().transpose(0, 1)
-                values = torch.cat((state.v_cache[:start], v)).float().transpose(0, 1)
-                # Broadcast each KV head across its contiguous group of query heads.
-                grouped = q.transpose(0, 1).reshape(cfg.num_kv_heads, -1, len(x), cfg.head_dim)
-                logits = grouped @ keys[:, None].transpose(-2, -1)
-                logits.mul_(1 / math.sqrt(cfg.head_dim)).add_(mask)
-                attended = logits.softmax(dim=-1) @ values[:, None]
-                attended = attended.reshape(cfg.num_heads, len(x), cfg.head_dim).transpose(0, 1)
-            gated = (attended * gate.float().sigmoid()).flatten(1).contiguous()
-            out = self._project(self.proj_o, gated, cfg.hidden_size)
-
-        if not (use_fast or use_sparse or use_chunked):
-            state.k_cache[start:end].copy_(k)
-            state.v_cache[start:end].copy_(v)
-        if update_index:
-            if cfg.compact_index_raw:
-                state._raw_tail(end).copy_(tail)
-            else:
-                state.indexer_k_raw[start:end].copy_(raw)
-            state.indexer_k_pooled[first:first + len(new_pools)].copy_(new_pools)
-        state._index_valid = update_index
-        state.seq_len = end
+            if update_index:
+                if cfg.compact_index_raw:
+                    state._raw_tail(end).copy_(tail)
+                else:
+                    state.indexer_k_raw[start:end].copy_(raw)
+                if not use_view and count > first:
+                    state.indexer_k_pooled[first:count].copy_(new_pools)
+            state._index_valid = update_index
+            state.seq_len = end
+        except BaseException:
+            if update_index and count > first:
+                state.indexer_k_pooled[first:count].zero_()
+            raise
         if return_intermediates:
             return out, dict(indexer_k_raw=raw, indexer_q=index_q, indexer_k=pooled,
                              indexer_score=scores, indexer_top_k=top, indexer_sel=mask,
